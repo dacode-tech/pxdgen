@@ -219,16 +219,16 @@ class PxdGen:
                 body.writeline('')
 
                 if self.opts.output:
-                    pxd = os.path.splitext(os.path.basename(file))[0] + ".pxd"
+                    pxd = os.path.splitext(header_path)[0] + ".pxd"
                     out_path = os.path.join(self.opts.output, space_name.replace("::", os.path.sep))
-                    out_file = os.path.join(out_path, pxd)
+                    out_file = os.path.join(out_path, pxd.replace("-", "_"))
                     init = ctx.get(space_name, TabWriter())
                     init_import = os.path.relpath(out_file, self.opts.output).replace(os.path.sep, '.').replace(".pxd", '')
                     init.writeline(f"from {init_import} cimport *")
                     ctx[space_name] = init
 
-                    if not os.path.isdir(out_path):
-                        os.makedirs(out_path)
+                    if not os.path.isdir(os.path.dirname(out_file)):
+                        os.makedirs(os.path.dirname(out_file))
 
                     stream = open(out_file, 'w')
                 else:
