@@ -47,6 +47,8 @@ class TestHeaders(unittest.TestCase):
         opts.recursive = False
         opts.language = ''
         opts.include = [p for p in cfg["Clang"]["include"].split(pathsep)]
+        opts.include_headers = []
+        opts.project_search_path = cfg["Clang"]["search_path"].split(pathsep) if "search_path" in cfg["Clang"] else []
         opts.libs = cfg["Clang"]["library"]
         opts.verbose = True
         opts.flags = []
