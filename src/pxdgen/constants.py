@@ -20,11 +20,11 @@ import clang.cindex
 kinds = clang.cindex.CursorKind
 TAB_LENGTH = 4
 TAB = ' ' * TAB_LENGTH
-RE_DECLTYPE = re.compile("decltype\(.+\)")
-RE_CPP_INCLUDE = re.compile(" *#include *[<\"].+\.h(pp)?[>\"] *")
-RE_CPP_INT = re.compile("-?\d{1,20}[uU]?")
-RE_CPP_HEX = re.compile("-?0[xX][0-9A-Fa-f]+[uU]?")
-RE_CPP_FLOAT = re.compile("-?\d+(\.\d+)?[fF]?")
+RE_DECLTYPE = re.compile(r"decltype\(.+\)")
+RE_CPP_INCLUDE = re.compile(r" *#include *[<\"].+\.h(pp)?[>\"] *")
+RE_CPP_INT = re.compile(r"-?\d{1,20}[uU]?")
+RE_CPP_HEX = re.compile(r"-?0[xX][0-9A-Fa-f]+[uU]?")
+RE_CPP_FLOAT = re.compile(r"-?\d+(\.\d+)?[fF]?")
 
 SPACE_KINDS = (
     kinds.STRUCT_DECL,
