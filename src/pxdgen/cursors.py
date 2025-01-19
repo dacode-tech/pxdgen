@@ -369,6 +369,9 @@ class DataType(CCursor):
         else:
             typename = self.typename
 
+        if self.cursor.kind == clang.cindex.CursorKind.VAR_DECL:
+            typename = f"extern {typename}"
+
         # Clang refers to arrys in int[20] syntax
         # This block extracts the array size portion,
         # and is saved to suffix so that the end

@@ -57,7 +57,7 @@ STRUCTURED_DATA_KINDS = (
 # Anything 100% able to be represented by the DataType class
 BASIC_DATA_KINDS = (
     kinds.PARM_DECL,
-#    kinds.VAR_DECL,
+    kinds.VAR_DECL,
     kinds.FIELD_DECL
 )
 ANON_KINDS = STRUCTURED_DATA_KINDS + (
