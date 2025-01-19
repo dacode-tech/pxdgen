@@ -205,10 +205,17 @@ class PxdGen:
 
                 header_path = None
                 for path in search_paths:
-                    potential_path = os.path.join(path, file)
-                    if os.path.exists(potential_path):
-                        header_path = os.path.relpath(potential_path, path)
-                        break
+                    abs_path = os.path.abspath(path)
+                    if file.startswith(abs_path):
+                        rel_path = os.path.relpath(file, abs_path)
+                        if header_path is None or len(rel_path.split(os.sep)) < len(header_path.split(os.sep)):
+                            header_path = rel_path
+                    else:
+                        potential_path = os.path.join(path, file)
+                        if os.path.exists(potential_path):
+                            rel_path = os.path.relpath(potential_path, path)
+                            if header_path is None or len(rel_path.split(os.sep)) < len(header_path.split(os.sep)):
+                                header_path = rel_path
 
                 if header_path is None:
                     raise FileNotFoundError(f"Header file '{file}' not found in search paths")
