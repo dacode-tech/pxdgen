@@ -94,6 +94,16 @@ class PxdGen:
                 clang_args.append("-I")
                 clang_args.append(i)
 
+        if program_options.project_search_path:
+            for i in program_options.project_search_path:
+                clang_args.append("-I")
+                clang_args.append(i)
+
+        if program_options.include_headers:
+            for i in program_options.include_headers:
+                clang_args.append("-include")
+                clang_args.append(i)
+
         if program_options.language:
             clang_args += ["-x", program_options.language]
 
@@ -157,9 +167,9 @@ class PxdGen:
                 if d.severity == 0:
                     continue
                 if self.opts.verbose and d.severity < 3:
-                    px_log(f"{SEVERITY[d.severity]}: {d.spelling}", source="Clang")
+                    px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
                 elif d.severity >= 3:
-                    px_log(f"{SEVERITY[d.severity]}: {d.spelling}", source="Clang")
+                    px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
                     if FLAG_ERROR_EXIT in self.flags:
                         exit()
 
@@ -189,7 +199,21 @@ class PxdGen:
                     for i in pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive):
                         imports.add(i)
 
-                for line in pxspace.lines(os.path.relpath(file, self.opts.relpath), FLAG_SYS_HEADER in self.flags):
+                # In the relevant part of the code
+                search_paths = self.opts.project_search_path + [self.opts.relpath]
+                search_paths = sorted(set(search_paths), reverse=True)
+
+                header_path = None
+                for path in search_paths:
+                    potential_path = os.path.join(path, file)
+                    if os.path.exists(potential_path):
+                        header_path = os.path.relpath(potential_path, path)
+                        break
+
+                if header_path is None:
+                    raise FileNotFoundError(f"Header file '{file}' not found in search paths")
+
+                for line in pxspace.lines(header_path, FLAG_SYS_HEADER in self.flags):
                     body.writeline(line)
 
                 body.writeline('')
@@ -268,9 +292,16 @@ def main():
     argp.add_argument("-I", "--include",
                       action="append",
                       help="Add a directory to Clang's include path")
+    argp.add_argument("-i",
+                      dest="include_headers",
+                      action="append",
+                      help="Include file by Clang before parsing (clang's -include option)")
     argp.add_argument("-L", "--libclang-path",
                       dest="libs",
                       help="Specify the path to a directory containing libclang and its dependencies")
+    argp.add_argument("-P", "--project-search-path",
+                      action="append",
+                      help="Project search path for header files")
     argp.add_argument("-v", "--verbose",
                       action="store_true",
                       help="Print the status of the application to stdout")
