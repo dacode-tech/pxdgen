@@ -551,6 +551,8 @@ def full_type_repr(ctype: clang.cindex.Type, ref_cursor: clang.cindex.Cursor) ->
         if decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND:
             rep = REPLACED_IMPORTS.get(subtype.spelling)
             return subtype.spelling if rep is None else rep
+        # if decl.kind in ANON_KINDS:
+        #     return subtype.spelling
 
         return get_relative_type_name(ref_cursor, decl)
 

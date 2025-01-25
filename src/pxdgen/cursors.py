@@ -83,12 +83,12 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
         elif child.cursor.kind in ANON_KINDS:
             declared_types.add(child.name)
         for assoc in CCursor._base_assoc_types(child.cursor):
-            if assoc.cursor.kind in ANON_KINDS:
-                declared_types.add(assoc.name)
             if assoc.forward:
                 forward_decls[assoc] = None
             elif assoc.anonymous:
                 anonymous_decls[assoc] = None
+            elif assoc.cursor.kind in ANON_KINDS:
+                declared_types.add(assoc.name)
 
     forward_decls = list(forward_decls.keys())
     anonymous_decls = list(anonymous_decls.keys())
@@ -204,6 +204,10 @@ class CCursor:
 
     def __hash__(self) -> int:
         return self._address.__hash__()
+
+    @property
+    def is_definition(self):
+        return self.cursor.is_definition()
 
     @property
     def is_space(self):
@@ -633,6 +637,9 @@ class Enumeration(CCursor):
         """
         yield Enumeration.cython_header(kwargs.get("typedef", False), kwargs.get("name", self.name))
 
+        if not self.is_definition:
+            return
+
         for line in self.members():
             yield TAB + line
 
@@ -702,6 +709,11 @@ class Union(CCursor):
         @return: Generator[str]
         """
         name = kwargs.get("name", self.name)
+
+        if not self.is_definition:
+            yield f"{Union.cython_header(kwargs.get("typedef", False), name)}: pass"
+            return
+
         for line in block(
             self._children,
             name,
@@ -783,7 +795,7 @@ class Typedef(CCursor):
                 yield line
             return
 
-        yield f"ctypedef {result} {self.name}"
+        yield f"ctypedef {result} {self.name} # {self.cursor.location}"
 
 
 class Struct(CCursor):
@@ -852,6 +864,11 @@ class Struct(CCursor):
         @return: Generator[str]
         """
         name = kwargs.get("name", self.name)
+
+        # if not self.is_definition:
+        #     yield f"{self.cython_header(kwargs.get("typedef", False), name)}"
+        #     yield TAB + "pass"
+        #     return
 
         for line in block(
             self._children,
@@ -923,6 +940,41 @@ class Namespace:
         for c in self.children:
             print(c.location.file.name, c.spelling)
 
+        self.declared_types = dict.fromkeys([])
+        self.project_imports = dict.fromkeys([])
+        self.forward_declarations = dict.fromkeys([])
+        
+        # First pass - collect all declarations
+        for child in self.children:
+            if child.location.file.name == self.main_header and child.is_definition():
+                self.declared_types[child] = None
+
+            # Collect associated types for import/forward analysis
+            for t in self._get_all_assoc(child):
+                t_file = t.file or ""
+
+                addr = t.address
+                candidate_type = (
+                    t.file != self.main_header and
+                    addr not in IGNORED_IMPORTS and
+                    addr not in REPLACED_IMPORTS 
+                )
+                if t.cursor.is_definition():
+                    if t_file == self.main_header:
+                        self.declared_types[t] = None
+                        continue
+                    elif t_file in self.valid_headers:
+                        self.project_imports[t] = child
+                        continue
+                    elif STD_IMPORTS.get(addr) is not None:
+                        self.project_imports[t] = child
+                        continue
+                    elif candidate_type:
+                        self.forward_declarations[t] = None
+                elif candidate_type and t_file not in self.valid_headers:
+                    self.forward_declarations[t] = None
+
+
     @property
     def has_declarations(self) -> bool:
         """
@@ -941,21 +993,7 @@ class Namespace:
         @return: Set of CCursors of type declarations that
         need to be defined.
         """
-        # assert not self.recursive, "Forward declarations should not be used when recursion is enabled"
-
-        result = dict.fromkeys([])
-
-        for child in self.children:
-            for t in Namespace._get_all_assoc(child):
-                addr = t.address
-                if (
-                    t.file != self.main_header and
-                    addr not in IGNORED_IMPORTS and
-                    addr not in REPLACED_IMPORTS
-                ):
-                    result[t] = None
-
-        return result.keys()
+        return self.forward_declarations.keys()
 
     def lines(self, rel_header_path: str, system_header: bool) -> Generator[str, None, None]:
         """
@@ -1001,34 +1039,26 @@ class Namespace:
         """
         result = set()
 
-        for child in self.children:
-            for t in specialize(child).associated_types:
+        for t, child in self.project_imports.items():
+            if t.file not in self.valid_headers:
+                # Handle if import should be done via libc/libcpp
+                stdpath = STD_IMPORTS.get(t.address)
 
-                if t.cursor.kind in TEMPLATE_KINDS:
+                if stdpath is not None:
+                    result.add(f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}")
                     continue
 
-                if t.file not in self.valid_headers:
-                    # Handle if import should be done via libc/libcpp
-                    stdpath = STD_IMPORTS.get(t.address)
+            if self.recursive and self.use_whitelist:
+                packed = False
+            else:
+                packed = self.recursive
 
-                    if stdpath is not None:
-                        result.add(f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}")
-                        continue
+            default = self.main_header if self.recursive else None
+            res = utils.get_import_string(child, t.cursor, packed, self.search_paths, default)
+            # print(child.location, child.spelling, "[", t.file, "]", res)
 
-                    if not include_all:
-                        continue
-
-                if self.recursive and self.use_whitelist:
-                    packed = False
-                else:
-                    packed = self.recursive
-
-                default = self.main_header if self.recursive else None
-                res = utils.get_import_string(child, t.cursor, packed, self.search_paths, default)
-                # print(child.location, child.spelling, "[", t.file, "]", res)
-
-                if res is not None:
-                    result.add(res)
+            if res is not None:
+                result.add(res)
 
         return result
 
