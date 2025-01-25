@@ -68,7 +68,8 @@ STRUCT_ATTR_KINDS = (
     kinds.ALIGNED_ATTR,
     kinds.PACKED_ATTR,
     kinds.WARN_UNUSED_ATTR,
-    kinds.VISIBILITY_ATTR
+    kinds.VISIBILITY_ATTR,
+    kinds.UNEXPOSED_ATTR
 )
 TYPE_REFS = (
     kinds.TYPE_REF,

@@ -22,6 +22,9 @@ from . import utils
 from .constants import *
 from typing import Optional, Generator, Set, Any, Tuple, List
 
+# WORKAROUND: add __hash__ to clang.cindex.Cursor
+clang.cindex.Cursor.__hash__ = lambda x: x.hash
+
 
 def specialize(cursor: clang.cindex.Cursor) -> CCursor:
     """
@@ -62,32 +65,46 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
                       have restricted declarations.
     @return         : Generator[str]
     """
-    forward_decls = list()
-    anonymous_decls = list()
+    forward_decls = dict.fromkeys([])
+    anonymous_decls = dict.fromkeys([])
+    declared_types = set()
 
+    # print("===============")
+    # import traceback
+    # traceback.print_stack()
     for child in children:
-        if child.forward:
-            forward_decls.append(child)
-        elif child.anonymous:
-            anonymous_decls.append(child)
-        for assoc in CCursor._base_assoc_types(child.cursor):
-            if assoc.forward:
-                forward_decls.append(assoc)
-            elif assoc.anonymous:
-                anonymous_decls.append(assoc)
 
-    forward_decls = list(set(forward_decls))
-    anonymous_decls = list(set(anonymous_decls))
+        # if "sigset_t" in child.name:
+        # print(f"Assoc: {child.name} {child.cursor.location}")
+        if child.forward:
+            forward_decls[child] = None
+        elif child.anonymous:
+            anonymous_decls[child] = None
+        elif child.cursor.kind in ANON_KINDS:
+            declared_types.add(child.name)
+        for assoc in CCursor._base_assoc_types(child.cursor):
+            if assoc.cursor.kind in ANON_KINDS:
+                declared_types.add(assoc.name)
+            if assoc.forward:
+                forward_decls[assoc] = None
+            elif assoc.anonymous:
+                anonymous_decls[assoc] = None
+
+    forward_decls = list(forward_decls.keys())
+    anonymous_decls = list(anonymous_decls.keys())
     prefix = '' if restrict else TAB
 
     if not restrict:
         yield header
 
     for i, cursor in enumerate(anonymous_decls):
-        for line in cursor.lines(name=f"pxdgen_anon_{name}_{i}"):
+        for line in cursor.lines(name=f"pxdgen_anon_{name}_{i}", typedef=True):
             yield prefix + line
     for decl in forward_decls:
-        for line in decl.lines():
+        if decl.name in declared_types:
+            continue
+        print(f"F: {decl.name} {decl.cursor.location}")
+        for line in decl.lines(typedef=True):
             yield prefix + line
 
     if restrict:
@@ -128,6 +145,10 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
             ut, token = utils.get_underlying_type(child.cursor.underlying_typedef_type)
             utd = ut.get_declaration()
 
+            if (utd.spelling == child.name and token == '' and 
+                (utd.kind in ANON_KINDS and utd.spelling in declared_types)):
+                continue
+
             try:
                 ind = typedefs.index(utd)
             except ValueError:
@@ -153,7 +174,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
             if found:
                 continue
 
-        for i, line in enumerate(child.lines()):
+        for i, line in enumerate(child.lines(typedef=True)):
             commented = line.strip().startswith('#')
             if restrict and isinstance(child, Function) and child.is_static_method:
                 yield TAB + ("#  " if commented else '') + "@staticmethod"
@@ -250,7 +271,7 @@ class CCursor:
         return self._address
 
     @property
-    def associated_types(self) -> Set[CCursor]:
+    def associated_types(self) -> List[CCursor]:
         """
         Get the associated types within this cursor.
 
@@ -285,23 +306,29 @@ class CCursor:
         return utils.is_typename_unsupported(self.cursor.type)
 
     @staticmethod
-    def _base_assoc_types(cursor: clang.cindex.Cursor) -> Set[CCursor]:
-        result = set()
+    def _base_assoc_types(cursor: clang.cindex.Cursor) -> List[CCursor]:
+        result = dict.fromkeys([])
 
         for child in cursor.get_children():
             if child.kind in TYPE_REFS:
                 cdef = child.get_definition()
                 if cdef is not None:
-                    result.add(specialize(cdef))
+                    result[specialize(cdef)] = None
                 else:
                     cdef = child.type.get_declaration()
                     if cdef.kind != clang.cindex.CursorKind.NO_DECL_FOUND:
-                        result.add(specialize(cdef))
+                        result[specialize(cdef)] = None
 
-        return result
+        return result.keys()
 
     def lines(self, **kwargs) -> Generator[str, None, None]:
         raise NotImplementedError(f"Abstract method `lines` called in CCursor abstract class with cursor {self.cursor.kind}:{self.cursor.spelling}")
+
+    def __repr__(self):
+        return f"<{type(self).__name__} {self.name}>"
+
+    def __str__(self):
+        return f"<{type(self).__name__} {self.name}>"
 
 
 class DataType(CCursor):
@@ -315,19 +342,20 @@ class DataType(CCursor):
         super().__init__(cursor)
 
     @property
-    def associated_types(self) -> Set[CCursor]:
+    def associated_types(self) -> List[CCursor]:
         """
         Override from base class to support
         function pointers.
         """
-        result = super().associated_types
+        result = dict.fromkeys(super().associated_types)
 
         if self.is_function_pointer:
             for child in self.cursor.get_children():
                 if child.kind == clang.cindex.CursorKind.PARM_DECL:
-                    result.update(DataType(child).associated_types)
+                    for assoc in DataType(child).associated_types:
+                        result[assoc] = None
 
-        return result
+        return result.keys()
 
     @property
     def unsupported(self) -> bool:
@@ -483,12 +511,13 @@ class Function(CCursor):
 
         @return: Set[CCursor]
         """
-        result = super().associated_types
+        result = dict.fromkeys(super().associated_types)
 
         for arg in self._args:
-            result.update(arg.associated_types)
+            for assoc in arg.associated_types:
+                result[assoc] = None
 
-        return result
+        return result.keys()
 
     @property
     def unsupported(self) -> bool:
@@ -625,7 +654,8 @@ class Enumeration(CCursor):
     @staticmethod
     def iterate(cursor: clang.cindex.Cursor) -> Generator[Tuple[clang.cindex.CursorKind, str, int], None, None]:
         for child in cursor.get_children():
-            yield child.kind, child.spelling, child.enum_value
+            if child.kind == clang.cindex.CursorKind.ENUM_CONSTANT_DECL:
+                yield child.kind, child.spelling, child.enum_value
 
     @staticmethod
     def cython_header(typedef: bool, name: str) -> str:
@@ -655,12 +685,13 @@ class Union(CCursor):
 
     @property
     def associated_types(self) -> Set[CCursor]:
-        result = set()
+        result = dict.fromkeys([])
 
         for child in self._children:
-            result.update(child.associated_types)
+            for assoc in child.associated_types:
+                result[assoc] = None
 
-        return result
+        return result.keys()
 
     def lines(self, **kwargs) -> Generator[str, None, None]:
         """
@@ -804,12 +835,13 @@ class Struct(CCursor):
 
     @property
     def associated_types(self) -> Set[CCursor]:
-        result = set()
+        result = dict.fromkeys([])
 
         for child in self._children:
-            result.update(child.associated_types)
+            for assoc in child.associated_types:
+                result[assoc] = None
 
-        return result
+        return result.keys()
 
     def lines(self, **kwargs) -> Generator[str, None, None]:
         """
@@ -846,7 +878,7 @@ class Struct(CCursor):
 
 
 class Namespace:
-    def __init__(self, cursors: list, recursive: bool, use_whitelist: bool, main_header: str,  valid_headers: set, *_):
+    def __init__(self, cursors: list, recursive: bool, use_whitelist: bool, main_header: str,  valid_headers: set, search_paths: list, *_):
         """
         Represents a Cython namespace declaration, given the following parameters.
 
@@ -855,18 +887,41 @@ class Namespace:
         @param use_whitelist: Whether to use the whitelist feature of recursive parsing.
         @param main_header: The header file to accept declarations from.
         @param valid_headers: The set of headers being parsed.
+        @param search_paths: Project search paths for resolving imports
         """
         self.cursors = [CCursor(c) for c in cursors]
         self.cpp_name = self.cursors[0].address if cursors[0].kind in SPACE_KINDS else ''
         self.recursive = recursive
         self.main_header = main_header
         self.valid_headers = valid_headers
+        self.search_paths = search_paths
         self.children = list()
         self.use_whitelist = use_whitelist
         self.class_space = all(utils.is_cppclass(c) for c in cursors)
 
+        dependee = set()
+        dependencies = set()
         for cursor in self.cursors:
-            self.children += filter(self._child_filter, cursor)
+            for children in cursor:
+                if os.path.abspath(children.location.file.name) == self.main_header:
+                    dependee.add(children)
+                    # dependee.add(specialize(children))
+
+        for d in dependee:
+            dependencies.update(dict.fromkeys(Namespace._get_all_assoc(d)))
+#            dependencies.update(d.associated_types)
+
+        for cursor in self.cursors:
+            for children in cursor:
+                if not self._child_filter(children):
+                    continue
+                if os.path.abspath(children.location.file.name) == self.main_header:
+                    self.children.append(children)
+                elif children in dependencies:
+                # elif specialize(children) in dependencies:
+                    self.children.append(children)
+        for c in self.children:
+            print(c.location.file.name, c.spelling)
 
     @property
     def has_declarations(self) -> bool:
@@ -878,7 +933,7 @@ class Namespace:
         return len(self.children) > 0
 
     @property
-    def forward_decls(self) -> Set[CCursor]:
+    def forward_decls(self) -> List[CCursor]:
         """
         Empty declarations needed to resolve types that
         have not been included.
@@ -888,7 +943,7 @@ class Namespace:
         """
         assert not self.recursive, "Forward declarations should not be used when recursion is enabled"
 
-        result = set()
+        result = dict.fromkeys([])
 
         for child in self.children:
             for t in Namespace._get_all_assoc(child):
@@ -898,9 +953,9 @@ class Namespace:
                     addr not in IGNORED_IMPORTS and
                     addr not in REPLACED_IMPORTS
                 ):
-                    result.add(t)
+                    result[t] = None
 
-        return result
+        return result.keys()
 
     def lines(self, rel_header_path: str, system_header: bool) -> Generator[str, None, None]:
         """
@@ -964,12 +1019,13 @@ class Namespace:
                         continue
 
                 if self.recursive and self.use_whitelist:
-                    packed = t.file in self.valid_headers
+                    packed = False
                 else:
                     packed = self.recursive
 
-                default = os.path.splitext(os.path.basename(self.main_header))[0] if self.recursive else None
-                res = utils.get_import_string(child, t.cursor, packed, default)
+                default = self.main_header if self.recursive else None
+                res = utils.get_import_string(child, t.cursor, packed, self.search_paths, default)
+                # print(child.location, child.spelling, "[", t.file, "]", res)
 
                 if res is not None:
                     result.add(res)
@@ -990,6 +1046,13 @@ class Namespace:
             return False
         try:
             file_name = os.path.abspath(child.location.file.name)
+            return True
+            if "gpointer" == child.spelling:
+                print(f"QEnumLookup: {child.spelling} {child.kind} {child.location}",
+                self.recursive and not self.use_whitelist,
+                self.recursive and self.use_whitelist and file_name in self.valid_headers,
+                file_name == self.main_header
+                )
             return (
                 self.recursive and not self.use_whitelist or
                 self.recursive and self.use_whitelist and file_name in self.valid_headers or
@@ -999,8 +1062,8 @@ class Namespace:
             return False
 
     @staticmethod
-    def _get_all_assoc(cursor: clang.cindex.Cursor) -> Set[CCursor]:
-        result = set()
+    def _get_all_assoc(cursor: clang.cindex.Cursor) -> List[CCursor]:
+        result = dict.fromkeys([])
         stack = [cursor]
 
         while len(stack):
@@ -1024,6 +1087,6 @@ class Namespace:
                     # Greatly reduces the time required
                     if spec not in result:
                         stack.append(decl)
-                        result.add(spec)
+                        result[spec] = None
 
-        return result
+        return result.keys()

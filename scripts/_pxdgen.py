@@ -104,6 +104,11 @@ class PxdGen:
                 clang_args.append("-include")
                 clang_args.append(i)
 
+        if program_options.defines:
+            for d in program_options.defines:
+                clang_args.append("-D")
+                clang_args.append(d)
+
         if program_options.language:
             clang_args += ["-x", program_options.language]
 
@@ -178,8 +183,11 @@ class PxdGen:
             # The C "top-level" namespace
             namespaces[''] = [tu.cursor]
 
+            search_paths = self.opts.project_search_path + [self.opts.relpath]
+            search_paths = sorted(set(search_paths), reverse=True)
+
             for space_name, cursors in namespaces.items():
-                pxspace = Namespace(cursors, self.opts.recursive, len(self.opts.whitelist) > 0, file, valid_headers)
+                pxspace = Namespace(cursors, self.opts.recursive, len(self.opts.whitelist) > 0, file, valid_headers, search_paths)
 
                 if not pxspace.has_declarations:
                     continue
@@ -199,25 +207,10 @@ class PxdGen:
                     for i in pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive):
                         imports.add(i)
 
-                # In the relevant part of the code
-                search_paths = self.opts.project_search_path + [self.opts.relpath]
-                search_paths = sorted(set(search_paths), reverse=True)
-
-                header_path = None
-                for path in search_paths:
-                    abs_path = os.path.abspath(path)
-                    if file.startswith(abs_path):
-                        rel_path = os.path.relpath(file, abs_path)
-                        if header_path is None or len(rel_path.split(os.sep)) < len(header_path.split(os.sep)):
-                            header_path = rel_path
-                    else:
-                        potential_path = os.path.join(path, file)
-                        if os.path.exists(potential_path):
-                            rel_path = os.path.relpath(potential_path, path)
-                            if header_path is None or len(rel_path.split(os.sep)) < len(header_path.split(os.sep)):
-                                header_path = rel_path
-
-                if header_path is None:
+                try:
+                    header_path, module_path = utils.get_module_path_from_file(file, search_paths)
+                    header_path = header_path.rsplit('.', 1)[0] + ".pxd"
+                except FileNotFoundError:
                     raise FileNotFoundError(f"Header file '{file}' not found in search paths")
 
                 for line in pxspace.lines(header_path, FLAG_SYS_HEADER in self.flags):
@@ -296,6 +289,10 @@ def main():
                       help="Add to a whitelist to tune the recursive option")
     argp.add_argument("-x", "--language",
                       help="Force Clang to use the specified language for interpretation")
+    argp.add_argument("-D",
+                      dest="defines",
+                      action="append",
+                      help="Add a define to Clang's preprocessor")
     argp.add_argument("-I", "--include",
                       action="append",
                       help="Add a directory to Clang's include path")

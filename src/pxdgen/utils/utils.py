@@ -55,6 +55,8 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
             child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child),
             recursive or os.path.abspath(child.location.file.name) in valid_headers
         ))
+        if child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child):
+            print(f"Namespace: {child.spelling}")
         if add_cond:
             namespaces.append(child)
 
@@ -159,7 +161,8 @@ def is_cppclass(cursor: clang.cindex.Cursor) -> bool:
         if child.kind in STRUCT_ATTR_KINDS:
             continue
 
-        return True
+        # FIXME: should be True
+        return False
 
     return False
 
@@ -411,15 +414,51 @@ def get_relative_type_name(importer: clang.cindex.Cursor, importee: clang.cindex
         )
 
 
-def get_import_string(importer: clang.cindex.Cursor, importee: clang.cindex.Cursor, packed: bool, default: Optional[str]) -> Optional[str]:
+def get_module_path_from_file(file_path: str, search_paths: list) -> Tuple[str, str]:
+    """
+    Gets the Python-style module path from a file path using the project's search paths.
+    
+    @param file_path: Absolute path to the file
+    @param search_paths: List of search paths to try, in order of preference
+    @return: Tuple of (relative header path, Python-style module path)
+    @raises FileNotFoundError: If the file is not found in any search path
+    """
+    header_path = None
+    search_paths = sorted(set(search_paths), reverse=True)
+
+    file_abs_path = os.path.abspath(file_path)
+    for path in search_paths:
+        abs_path = os.path.abspath(path)
+        if file_abs_path.startswith(abs_path):
+            rel_path = os.path.relpath(file_abs_path, abs_path)
+            if header_path is None or len(rel_path.split(os.sep)) < len(header_path.split(os.sep)):
+                header_path = rel_path
+        else:
+            potential_path = os.path.join(path, file_abs_path)
+            if os.path.exists(potential_path):
+                rel_path = os.path.relpath(potential_path, path)
+                if header_path is None or len(rel_path.split(os.sep)) < len(header_path.split(os.sep)):
+                    header_path = rel_path
+
+    if header_path is None or header_path.startswith('..'):
+        raise FileNotFoundError(f"File '{file_path}' not found in search paths")
+
+    # Convert path to module path
+    module_path = os.path.splitext(header_path)[0]
+    print(module_path, header_path)
+    return header_path, module_path.replace(os.path.sep, '.').replace('-', '_')
+
+
+def get_import_string(importer: clang.cindex.Cursor, importee: clang.cindex.Cursor, 
+                  packed: bool, search_paths: list, default: str) -> Optional[str]:
     """
     Calculates an import string given two reference cursors.
 
     @param importer: The reference type declaration.
     @param importee: The imported type declaration.
     @param packed: Whether imports in the same namespace
-    and different headers are being "packed" into the
-    same pxd.
+    and different headers are being "packed" into the same pxd.
+    @param search_paths: Project search paths to resolve module paths
     @param default: If provided, it serves as an override
     for imports which have no namespace to import from.
     @return: The import string following Cython syntax.
@@ -447,30 +486,34 @@ def get_import_string(importer: clang.cindex.Cursor, importee: clang.cindex.Curs
 
         # Same file, no import required
         if importer_file is None or importee_file is None:
+            print(f"Warning: No file found for {importer.location} or {importee.location}")
             return None
-        if importer_file.name == importee_file.name:
-            return None
-
-        # If "C-style" and not in C++ namespace, declarations are placed in filename.pxd in output directory
-        importee_namespace = importee_namespace or os.path.splitext(os.path.basename(importee_file.name))[0]
-
-        return f"from {importee_namespace.replace('::', '.')} cimport {importee_dot[0]}"
-
-    if not importee_namespace:
-        importee_file = importee.location.file
-
-        if importee_file is None:
+        if importer_file.name == importee_file.name or importee_file.name == default:
+            print(f"Warning: {importer.location} == {importee.location}")
             return None
 
-        importee_namespace = default or os.path.splitext(os.path.basename(importee_file.name))[0]
+        try:
+            _, module_path = get_module_path_from_file(importee_file.name, search_paths)
+            return f"from {module_path} cimport {importee_dot[0]}"
+        except FileNotFoundError:
+            print(f"WARN: Could not find module path for {importee_file.name}")
+            return None
 
-        return f"from {importee_namespace} cimport {importee_dot[0]}"
+    # Handle std:: imports
+    if importee_addr in STD_IMPORTS:
+        return f"from {STD_IMPORTS[importee_addr]} cimport {importee_dot[0]} as {importee_namespace.replace('::', '_')}_{importee_dot[0]}"
 
-    return "from {} cimport {} as {}".format(
-        importee_namespace.replace('::', '.'),
-        importee_dot[0],
-        importee_namespace.replace('::', '_') + '_' + importee_dot[0]
-    )
+    # For external headers, try to get module path
+    if importee_file:
+        try:
+            _, module_path = get_module_path_from_file(importee_file.name, search_paths)
+            return f"from {module_path} cimport {importee_dot[0]} as {importee_namespace.replace('::', '_')}_{importee_dot[0]}"
+        except FileNotFoundError:
+            pass
+
+    # Fallback for non-project headers
+    importee_namespace = importee_namespace or os.path.splitext(os.path.basename(importee_file.name))[0]
+    return f"from {importee_namespace.replace('::', '.')} cimport {importee_dot[0]} as {importee_namespace.replace('::', '_')}_{importee_dot[0]}"
 
 
 def full_type_repr(ctype: clang.cindex.Type, ref_cursor: clang.cindex.Cursor) -> str:
