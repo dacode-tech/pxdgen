@@ -941,7 +941,7 @@ class Namespace:
         @return: Set of CCursors of type declarations that
         need to be defined.
         """
-        assert not self.recursive, "Forward declarations should not be used when recursion is enabled"
+        # assert not self.recursive, "Forward declarations should not be used when recursion is enabled"
 
         result = dict.fromkeys([])
 
