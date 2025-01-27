@@ -445,7 +445,6 @@ def get_module_path_from_file(file_path: str, search_paths: list) -> Tuple[str, 
 
     # Convert path to module path
     module_path = os.path.splitext(header_path)[0]
-    print(module_path, header_path)
     return header_path, module_path.replace(os.path.sep, '.').replace('-', '_')
 
 

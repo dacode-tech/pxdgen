@@ -54,7 +54,7 @@ def specialize(cursor: clang.cindex.Cursor) -> CCursor:
         return CCursor(cursor)
 
 
-def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Generator[str, None, None]:
+def block(children: List[CCursor], name: str, header: str, restrict: bool, namespace: Namespace = None) -> Generator[str, None, None]:
     """
     Iterate over the lines of a block type.
 
@@ -72,19 +72,23 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
     # print("===============")
     # import traceback
     # traceback.print_stack()
-    for child in children:
+    if namespace:
+        forward_decls = dict.fromkeys(namespace.forward_decls)
 
+    for child in children:
         # if "sigset_t" in child.name:
         # print(f"Assoc: {child.name} {child.cursor.location}")
         if child.forward:
-            forward_decls[child] = None
+            if not namespace:
+                forward_decls[child] = None
         elif child.anonymous:
             anonymous_decls[child] = None
         elif child.cursor.kind in ANON_KINDS:
             declared_types.add(child.name)
         for assoc in CCursor._base_assoc_types(child.cursor):
             if assoc.forward:
-                forward_decls[assoc] = None
+                if not namespace:
+                    forward_decls[assoc] = None
             elif assoc.anonymous:
                 anonymous_decls[assoc] = None
             elif assoc.cursor.kind in ANON_KINDS:
@@ -103,7 +107,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
     for decl in forward_decls:
         if decl.name in declared_types:
             continue
-        print(f"F: {decl.name} {decl.cursor.location}")
+        # print(f"F: {decl.name} {decl.cursor.location}")
         for line in decl.lines(typedef=True):
             yield prefix + line
 
@@ -145,9 +149,12 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
             ut, token = utils.get_underlying_type(child.cursor.underlying_typedef_type)
             utd = ut.get_declaration()
 
-            if (utd.spelling == child.name and token == '' and 
-                (utd.kind in ANON_KINDS and utd.spelling in declared_types)):
-                continue
+            # if child.name == "AccelCPUState":
+            #     print("ADD-1", child.name, utd.spelling, utd.kind, utd.spelling in declared_types)
+
+            # if (utd.spelling == child.name and token == '' and 
+            #     (utd.kind in ANON_KINDS and utd.spelling in declared_types)):
+            #     continue
 
             try:
                 ind = typedefs.index(utd)
@@ -189,6 +196,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool) -> Ge
 
 class CCursor:
     def __init__(self, cursor: clang.cindex.Cursor):
+        self._location = None
         self.cursor = cursor
         self._address = "::".join((self.location, self.name)).strip("::")
 
@@ -268,7 +276,9 @@ class CCursor:
 
     @property
     def location(self) -> str:
-        return utils.get_cursor_location(self.cursor)
+        if self._location is None:
+            self._location = utils.get_cursor_location(self.cursor)
+        return self._location
 
     @property
     def address(self) -> str:
@@ -937,43 +947,88 @@ class Namespace:
                 elif children in dependencies:
                 # elif specialize(children) in dependencies:
                     self.children.append(children)
-        for c in self.children:
-            print(c.location.file.name, c.spelling)
+        # for c in self.children:
+        #     print(c.location.file.name, c.spelling)
 
         self.declared_types = dict.fromkeys([])
         self.project_imports = dict.fromkeys([])
         self.forward_declarations = dict.fromkeys([])
-        
+
+        processed = set()
         # First pass - collect all declarations
         for child in self.children:
-            if child.location.file.name == self.main_header and child.is_definition():
-                self.declared_types[child] = None
+            if child.location.file.name == self.main_header:
+                if child.is_definition():
+                    self.declared_types[specialize(child)] = None
+                    # if child.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
+                    #     underlying_type = utils.get_underlying_type(child.underlying_typedef_type)[0]
+                    #     underlying_decl = underlying_type.get_declaration()
+                    #     if child.spelling == "AddressSpace":
+                    #         print("ADD-0", underlying_type.kind, underlying_type.spelling)
+                    #     if underlying_decl.is_definition():
+                    #         self.declared_types[underlying_decl] = None
+                elif utils.is_forward_decl(child):
+                    self.forward_declarations[specialize(child)] = None
+
+                # if child.spelling in ("TypeImpl", "ObjectProperty"):
+                #     print("ADD-1", child.spelling, child.kind, child.location)
 
             # Collect associated types for import/forward analysis
             for t in self._get_all_assoc(child):
-                t_file = t.file or ""
+                if t in processed:
+                    continue
+                processed.add(t)
 
+                # if t.name in ("ObjectClass", "ObjectProperty"):
+                #     print("SKIP", t.name, t.cursor.kind, child.is_definition(), t.is_definition, t.forward, t.cursor.location)
+                # if (
+                #     child.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
+                #     # child.spelling == t.name and
+                #     child in self.declared_types
+                # ):
+                #     self.declared_types[t] = None
+                #     break
+
+                if t in self.declared_types:
+                    continue
+
+                t_file = t.file or ""
                 addr = t.address
+
                 candidate_type = (
-                    t.file != self.main_header and
                     addr not in IGNORED_IMPORTS and
                     addr not in REPLACED_IMPORTS 
                 )
-                if t.cursor.is_definition():
-                    if t_file == self.main_header:
+
+                # if t.name in ("TypeImpl", "ObjectProperty"):
+                #     print("ADD-2", t.name, t.cursor.kind, child.spelling, child.kind, t.location,
+                #           child.kind == clang.cindex.CursorKind.TYPEDEF_DECL,
+                #         #   child.spelling == t.name,
+                #           child in self.declared_types)
+
+                # Always check main header first
+                if t_file == self.main_header:
+                    if t.is_definition:
                         self.declared_types[t] = None
-                        continue
-                    elif t_file in self.valid_headers:
+                    elif t.forward:
+                        # Prioritize main header forward declarations over project imports
+                        self.forward_declarations[t] = None
+                    continue
+
+                if t.is_definition:
+                    if t_file in self.valid_headers:
+                        # if t.name in ("TypeImpl", "ObjectProperty"):
+                        #     print("IMP-1", t.name, t.cursor.kind, t.location)
                         self.project_imports[t] = child
-                        continue
                     elif STD_IMPORTS.get(addr) is not None:
                         self.project_imports[t] = child
-                        continue
                     elif candidate_type:
                         self.forward_declarations[t] = None
                 elif candidate_type and t_file not in self.valid_headers:
                     self.forward_declarations[t] = None
 
+        del processed
+        # print(self.forward_declarations)
 
     @property
     def has_declarations(self) -> bool:
@@ -1010,7 +1065,8 @@ class Namespace:
             children,
             name,
             self.cython_header(rel_header_path, system_header),
-            False
+            False,
+            namespace=self
         ):
             yield line
 

@@ -207,11 +207,11 @@ class PxdGen:
                     for i in pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive):
                         imports.add(i)
 
-                    fwd_decls = sorted(pxspace.forward_decls, key=lambda v: len(Namespace._get_all_assoc(v.cursor)))
+                    # fwd_decls = sorted(pxspace.forward_decls, key=lambda v: len(Namespace._get_all_assoc(v.cursor)))
 
-                    if len(fwd_decls):
-                        for line in block(fwd_decls, "toplevel", "cdef extern from *:", False):
-                            fwd.writeline(line)
+                    # if len(fwd_decls):
+                    #     for line in block(fwd_decls, "toplevel", "cdef extern from *:", False):
+                    #         fwd.writeline(line)
 
                 try:
                     header_path, module_path = utils.get_module_path_from_file(file, search_paths)
@@ -246,9 +246,9 @@ class PxdGen:
 
                     stream.write('\n')
 
-                    # if FLAG_EXTRA_DECLS in self.flags:
-                    stream.write(fwd.getvalue())
-                    stream.write('\n')
+                    if FLAG_EXTRA_DECLS in self.flags:
+                        stream.write(fwd.getvalue())
+                        stream.write('\n')
 
                     stream.write(body.getvalue())
                     stream.write('\n')
