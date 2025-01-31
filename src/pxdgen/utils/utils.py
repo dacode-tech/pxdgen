@@ -747,3 +747,14 @@ def convert_dialect(s: str) -> str:
     ret = ret.replace("restrict ", '').replace("volatile ", '').replace("typename ", '').replace("::", '.')
 
     return ret
+
+def rename_keywords(name: str) -> Tuple[str, str]:
+    PYTHON_KEYWORDS = set([
+        'False', 'None', 'True', 'and', 'as', 'assert', 'async', 'await', 'break', 'class', 'continue',
+        'def', 'del', 'elif', 'else', 'except', 'finally', 'for', 'from', 'global', 'if', 'import',
+        'in', 'is', 'lambda', 'nonlocal', 'not', 'or', 'pass', 'raise', 'return', 'try', 'while', 'with',
+        'yield', 'type'
+    ])
+    if name not in PYTHON_KEYWORDS:
+        return name, ""
+    return f"_{name}", f" \"{name}\""
