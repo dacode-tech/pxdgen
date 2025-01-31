@@ -20,10 +20,12 @@ import os
 import os.path
 import glob
 import clang.cindex
+import multiprocessing
 import pxdgen.utils as utils
 from pxdgen.utils import TabWriter
 from pxdgen.cursors import Namespace, block
 from colorama import Fore, Style, init as colorama_init
+from concurrent.futures import ProcessPoolExecutor, as_completed
 colorama_init()
 
 
@@ -77,16 +79,6 @@ class PxdGen:
         if program_options.libs:
             clang.cindex.Config.set_library_path(program_options.libs)
 
-        try:
-            self.index = clang.cindex.Index.create()
-        except clang.cindex.LibclangError as e:
-            msg = str(e)
-
-            if "set_library_path" in msg:
-                exit("Unable to find libclang.[so|dylib|dll]. Specify the path to PxdGen with `-L`")
-
-            exit(msg)
-
         clang_args = list()
 
         if program_options.include:
@@ -118,6 +110,8 @@ class PxdGen:
         self.file_mode = file_mode
         self.relpath = relpath
         self.flags = set(program_options.flags)
+        if not self.opts.output:
+            self.opts.nproc = 1
 
         from pxdgen.extensions import load_extensions
         load_extensions()
@@ -162,111 +156,168 @@ class PxdGen:
         ctx = dict()
         parse_opts = clang.cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD if FLAG_PARSE_DEFINES in self.flags else 0
 
-        for file in to_parse:
-            tu = self.index.parse(file, self.clang_args, options=parse_opts)
+        search_paths = self.opts.project_search_path + [self.opts.relpath]
+        search_paths = sorted(set(search_paths), reverse=True)
 
-            if self.opts.verbose:
-                px_log("Parsing ", file)
+        namespace_aggregator = {}
 
-            for d in tu.diagnostics:
-                if d.severity == 0:
-                    continue
-                if self.opts.verbose and d.severity < 3:
-                    px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
-                elif d.severity >= 3:
-                    px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
-                    if FLAG_ERROR_EXIT in self.flags:
-                        exit()
+        with ProcessPoolExecutor(max_workers=self.opts.nproc) as executor:
+            futures = {}
+            for file in to_parse:
+                futures[executor.submit(self._parse_file_write_direct,
+                                        file, valid_headers, parse_opts, search_paths)] = file
 
-            # Find the namespaces for the current file, and its associated cursors
-            namespaces = utils.find_namespaces(tu.cursor, valid_headers, self.opts.recursive)
-            # The C "top-level" namespace
-            namespaces[''] = [tu.cursor]
-
-            search_paths = self.opts.project_search_path + [self.opts.relpath]
-            search_paths = sorted(set(search_paths), reverse=True)
-
-            for space_name, cursors in namespaces.items():
-                pxspace = Namespace(cursors, self.opts.recursive, len(self.opts.whitelist) > 0, file, valid_headers, search_paths)
-
-                if not pxspace.has_declarations:
-                    continue
-
-                imports, fwd, body = set(), TabWriter(), TabWriter()
-
-                #  Imports are disabled if extra declarations are defined
-                #  Extra declarations are disabled if recursive is enabled
-                #  Imports are also disabled if output is directed to a single file/stream
-                if FLAG_EXTRA_DECLS in self.flags and not self.opts.recursive:
-                    fwd_decls = sorted(pxspace.forward_decls, key=lambda v: len(Namespace._get_all_assoc(v.cursor)))
-
-                    if len(fwd_decls):
-                        for line in block(fwd_decls, "toplevel", "cdef extern from *:", False):
-                            fwd.writeline(line)
-                elif self.opts.output or not self.opts.recursive or self.opts.recursive and self.opts.whitelist:
-                    for i in pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive):
-                        imports.add(i)
-
-                    # fwd_decls = sorted(pxspace.forward_decls, key=lambda v: len(Namespace._get_all_assoc(v.cursor)))
-
-                    # if len(fwd_decls):
-                    #     for line in block(fwd_decls, "toplevel", "cdef extern from *:", False):
-                    #         fwd.writeline(line)
-
+            for fut in as_completed(futures):
+                file = futures[fut]
                 try:
-                    header_path, module_path = utils.get_module_path_from_file(file, search_paths)
-                except FileNotFoundError:
-                    raise FileNotFoundError(f"Header file '{file}' not found in search paths")
+                    # Each worker returns aggregator info for the namespaces in that file
+                    per_file_agg = fut.result()
+                    # Merge aggregator lines into our global aggregator
+                    for ns, lines in per_file_agg.items():
+                        if ns not in namespace_aggregator:
+                            namespace_aggregator[ns] = set()
+                        namespace_aggregator[ns].update(lines)
+                except Exception as exc:
+                    px_log(f"Error: file={file}, exc={exc}")
 
-                for line in pxspace.lines(header_path, FLAG_SYS_HEADER in self.flags):
-                    body.writeline(line)
-
-                body.writeline('')
-
-                if self.opts.output:
-                    pxd = os.path.splitext(header_path)[0] + ".pxd"
-                    out_path = os.path.join(self.opts.output, space_name.replace("::", os.path.sep))
-                    out_file = os.path.join(out_path, pxd.replace("-", "_"))
-                    init = ctx.get(space_name, TabWriter())
-                    init_import = os.path.relpath(out_file, self.opts.output).replace(os.path.sep, '.').replace(".pxd", '')
-                    init.writeline(f"from {init_import} cimport *")
-                    ctx[space_name] = init
-
-                    if not os.path.isdir(os.path.dirname(out_file)):
-                        os.makedirs(os.path.dirname(out_file))
-
-                    stream = open(out_file, 'w')
-                else:
-                    stream = sys.stdout
-
-                try:
-                    for i in sorted(imports):
-                        stream.write(i)
-                        stream.write('\n')
-
-                    stream.write('\n')
-
-                    if FLAG_EXTRA_DECLS in self.flags:
-                        stream.write(fwd.getvalue())
-                        stream.write('\n')
-
-                    stream.write(body.getvalue())
-                    stream.write('\n')
-                finally:
-                    if stream is not sys.stdout:
-                        stream.close()
-
+        # If output is specified, write out __init__.pxd files for each namespace
         if self.opts.output:
-            for space_name in ctx:
-                # For C "top-level", do not use __init__.pxd, because
-                # The output directory is intended to be added to pxd
-                # path
+            for space_name, lines in namespace_aggregator.items():
+                # skip top-level global c-namespace
                 if not space_name:
                     continue
                 out_path = os.path.join(self.opts.output, space_name.replace("::", os.path.sep))
+                init_file = os.path.join(out_path, "__init__.pxd")
 
-                with open(os.path.join(out_path, "__init__.pxd"), 'w') as out:
-                    out.write(ctx[space_name].getvalue())
+                if not os.path.isdir(out_path):
+                    os.makedirs(out_path)
+
+                with open(init_file, 'w') as f:
+                    for line in sorted(lines):
+                        f.write(line + '\n')
+
+    def _parse_file_write_direct(self, file: str, valid_headers: set, parse_opts: int, search_paths: list[str]):
+        """
+        Worker function that parses a single file with clang, 
+        then writes directly to .pxd on disk (if output is specified),
+        or prints to stdout if no output is set.
+
+        Returns a dict { namespace_str: set_of_aggregator_lines }
+        so that the main process can generate __init__.pxd aggregator files.
+        """
+        # Create a local clang Index in each process or in each serial call
+        try:
+            index = clang.cindex.Index.create()
+        except clang.cindex.LibclangError as e:
+            if "set_library_path" in msg:
+                exit("Unable to find libclang.[so|dylib|dll]. Specify the path to PxdGen with `-L`")
+            msg = str(e)
+            exit(msg)
+            return {}
+
+        px_log(f"Parsing {file}...", source="PxdGen")
+        tu = index.parse(file, self.clang_args, options=parse_opts)
+
+        # Diagnostics
+        aggregator_data = {}
+        for d in tu.diagnostics:
+            if d.severity >= 3:  # Error or Fatal
+                px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
+                if FLAG_ERROR_EXIT in self.flags:
+                    # If we want to abort on error, do so
+                    os._exit(1)  # or raise SystemExit, but be mindful in parallel code
+            elif d.severity == 2 and self.opts.verbose:
+                px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
+
+        # Identify namespaces
+        namespaces = utils.find_namespaces(tu.cursor, valid_headers, self.opts.recursive)
+        # The top-level 'C' namespace
+        namespaces[''] = [tu.cursor]
+
+        for space_name, cursors in namespaces.items():
+            pxspace = Namespace(
+                cursors,
+                self.opts.recursive,
+                bool(self.opts.whitelist),
+                file,
+                valid_headers,
+                search_paths
+            )
+
+            if not pxspace.has_declarations:
+                continue
+
+            imports = set()
+            fwd_code = TabWriter()
+            body_code = TabWriter()
+
+            # if -f includerefs in flags and not recursive
+            if FLAG_EXTRA_DECLS in self.flags and not self.opts.recursive:
+                fwd_decls = sorted(pxspace.forward_decls, key=lambda v: len(Namespace._get_all_assoc(v.cursor)))
+                if fwd_decls:
+                    for line in block(fwd_decls, "toplevel", "cdef extern from *:", False):
+                        fwd_code.writeline(line)
+            else:
+                # normal imports if we are actually writing .pxd
+                if self.opts.output or not self.opts.recursive or (self.opts.recursive and self.opts.whitelist):
+                    for i in pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive):
+                        imports.add(i)
+
+            # Figure out correct pxd path
+            try:
+                header_path, module_path = utils.get_module_path_from_file(file, search_paths)
+            except FileNotFoundError:
+                # If we can't find it, skip
+                continue
+
+            # Build lines for the "body" of the .pxd
+            for line in pxspace.lines(header_path, FLAG_SYS_HEADER in self.flags):
+                body_code.writeline(line)
+            body_code.writeline('')
+
+            # If no --output, print to stdout in this process (serial anyway if no output).
+            if not self.opts.output:
+                # In "stdout mode," there's no aggregator for __init__ files,
+                # but let's still handle it consistently. We'll return empty aggregator lines.
+                for imp in sorted(imports):
+                    print(imp)
+                print()
+                if FLAG_EXTRA_DECLS in self.flags:
+                    print(fwd_code.getvalue())
+                print(body_code.getvalue())
+                print()
+                continue
+
+            # Otherwise, we are definitely writing to disk, 
+            # so let this process handle the actual .pxd writing:
+            pxd_name = os.path.splitext(header_path)[0] + ".pxd"
+            out_path = os.path.join(self.opts.output, space_name.replace("::", os.path.sep))
+            out_file = os.path.join(out_path, pxd_name.replace("-", "_"))
+
+            if not os.path.isdir(os.path.dirname(out_file)):
+                os.makedirs(os.path.dirname(out_file))
+
+            # Write the .pxd
+            with open(out_file, "w") as f:
+                for imp in sorted(imports):
+                    f.write(imp + "\n")
+                f.write("\n")
+
+                if FLAG_EXTRA_DECLS in self.flags:
+                    f.write(fwd_code.getvalue() + "\n")
+
+                f.write(body_code.getvalue() + "\n")
+
+            # Also gather aggregator lines so main process can create __init__.pxd
+            # For each namespace, we usually do: 'from {init_import} cimport *'
+            # E.g.: from some_path.some_module cimport *
+            init_import = os.path.relpath(out_file, self.opts.output)
+            init_import = init_import.replace(os.path.sep, ".").replace(".pxd", "")
+            agg_line = f"from {init_import} cimport *"
+
+            aggregator_data.setdefault(space_name, set()).add(agg_line)
+
+        return aggregator_data
 
 
 def main():
@@ -319,6 +370,10 @@ def main():
                       dest="flags",
                       default=[],
                       help="Set a flag to further tune the program output")
+    argp.add_argument("-j", "--nproc",
+                      type=int,
+                      default=multiprocessing.cpu_count(),
+                      help="Number of parallel processes to use for parsing headers")
 
     opts = argp.parse_args(args)
     proc = PxdGen(opts)

@@ -945,7 +945,7 @@ class Namespace:
             dependencies.update(dict.fromkeys(self._get_all_assoc(d)))
 #            dependencies.update(d.associated_types)
 
-        print("ABC", [f"{d.name} {d.location}" for d in dependencies])
+        # print("ABC", [f"{d.name} {d.location}" for d in dependencies])
 
         for cursor in self.cursors:
             for children in cursor:
@@ -966,7 +966,7 @@ class Namespace:
         processed = set()
         # First pass - collect all declarations
         for child in self.children:
-            print(f">> {child.spelling} {child.location}")
+            # print(f">> {child.spelling} {child.location}")
             if child.location.file.name == self.main_header:
                 if child.is_definition():
                     self.declared_types[specialize(child)] = None
@@ -974,8 +974,8 @@ class Namespace:
                         underlying_type = utils.get_underlying_type(child.underlying_typedef_type)[0]
                         underlying_decl = underlying_type.get_declaration()
                         ut_file = underlying_decl.location.file or ""
-                        if child.spelling == "Error":
-                            print("ADD-0", underlying_type.kind, underlying_type.spelling, underlying_decl.kind, underlying_decl.spelling, underlying_decl.is_definition(), utils.is_forward_decl(underlying_decl), underlying_decl.location)
+                        # if child.spelling == "Error":
+                        #     print("ADD-0", underlying_type.kind, underlying_type.spelling, underlying_decl.kind, underlying_decl.spelling, underlying_decl.is_definition(), utils.is_forward_decl(underlying_decl), underlying_decl.location)
                         if ut_file: # .is_definition():
                             ut_file = os.path.abspath(ut_file.name)
                             if ut_file != self.main_header and ut_file in self.valid_headers:
@@ -985,8 +985,8 @@ class Namespace:
                 elif utils.is_forward_decl(child):
                     self.forward_declarations[specialize(child)] = None
 
-                if child.spelling in ("pthread_mutex_t", "Error"):
-                    print("ADD-1", child.spelling, child.kind, child.location)
+                # if child.spelling in ("pthread_mutex_t", "Error"):
+                #     print("ADD-1", child.spelling, child.kind, child.location)
 
             # Collect associated types for import/forward analysis
             for t in self._get_all_assoc(child):
@@ -994,9 +994,9 @@ class Namespace:
                     continue
                 processed.add(t)
 
-                print(f"   >> {t.name} {t.cursor.kind} {t.location}")
-                if t.name in ("pthread_mutex_t", "Error"):
-                    print("SKIP", t.name, t.cursor.kind, child.is_definition(), t.is_definition, t.forward, t.cursor.location)
+                # print(f"   >> {t.name} {t.cursor.kind} {t.location}")
+                # if t.name in ("pthread_mutex_t", "Error"):
+                #     print("SKIP", t.name, t.cursor.kind, child.is_definition(), t.is_definition, t.forward, t.cursor.location)
                 # if (
                 #     child.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
                 #     # child.spelling == t.name and
@@ -1016,11 +1016,11 @@ class Namespace:
                     addr not in REPLACED_IMPORTS 
                 )
 
-                if t.name in ("pthread_mutex_t", "Error"):
-                    print("ADD-2", t.name, t.cursor.kind, child.spelling, child.kind, t.location,
-                          child.kind == clang.cindex.CursorKind.TYPEDEF_DECL,
-                        #   child.spelling == t.name,
-                          child in self.declared_types)
+                # if t.name in ("pthread_mutex_t", "Error"):
+                #     print("ADD-2", t.name, t.cursor.kind, child.spelling, child.kind, t.location,
+                #           child.kind == clang.cindex.CursorKind.TYPEDEF_DECL,
+                #         #   child.spelling == t.name,
+                #           child in self.declared_types)
 
                 # Always check main header first
                 if t_file == self.main_header:
@@ -1033,8 +1033,8 @@ class Namespace:
 
                 if t.is_definition:
                     if t_file in self.valid_headers:
-                        if t.name in ("pthread_mutex_t", "Error"):
-                            print("IMP-1", t.name, t.cursor.kind, t.location)
+                        # if t.name in ("pthread_mutex_t", "Error"):
+                        #     print("IMP-1", t.name, t.cursor.kind, t.location)
                         self.project_imports[t] = child
                         # self.forward_declarations[t] = None
                     elif STD_IMPORTS.get(addr) is not None:
@@ -1045,7 +1045,7 @@ class Namespace:
                     self.forward_declarations[t] = None
 
         del processed
-        print("FORWARD", self.forward_declarations)
+        # print("FORWARD", self.forward_declarations)
 
     @property
     def has_declarations(self) -> bool:
@@ -1164,66 +1164,6 @@ class Namespace:
         except AttributeError:
             return False
 
-    @staticmethod
-    def _get_top_level_types_and_fp_params(cursor: clang.cindex.Cursor) -> Set[CCursor]:
-        """
-        Returns a set of 'top-level' type references/children for a given cursor.
-        Depth-limited to:
-        - immediate function parameters or fields
-        - parameters of any function pointer fields/params
-        """
-        results = set()
-
-        def handle_function_proto(param_cursor: clang.cindex.Cursor):
-            """
-            If param_cursor is a function pointer, gather its parameter cursors.
-            """
-            # Check if this param is actually a function type
-            canonical = param_cursor.type.get_canonical()
-            if canonical.kind == clang.cindex.TypeKind.FUNCTIONPROTO:
-                # The parameters of the function pointer itself are children of the
-                # PARM_DECL or FIELD_DECL node in the AST.
-                for fp_child in param_cursor.get_children():
-                    if fp_child.kind == clang.cindex.CursorKind.PARM_DECL:
-                        results.add(specialize(fp_child))
-
-        for child in cursor.get_children():
-            kind = child.kind
-
-            # 1) For a function, top-level parameters are PARM_DECL
-            if kind == clang.cindex.CursorKind.PARM_DECL:
-                # Record the param's type spelling (or any detail you need).
-                results.add(specialize(child))
-                if cursor.spelling == "qemu_mutex_init":
-                    s = [f"{k.spelling} {k.kind}" for k in child.get_children()]
-                    print(f"+ {child.spelling}: {" ".join(s)}")
-
-                # If this param is a function pointer, collect its parameters
-                handle_function_proto(child)
-
-            # 2) For a record decl (struct/union, or even a class in C++),
-            #    we want to look at immediate fields, but do *not* chase deeper references.
-            elif kind in (clang.cindex.CursorKind.STRUCT_DECL, clang.cindex.CursorKind.UNION_DECL):
-                # Gather each FIELD_DECL
-                for field in child.get_children():
-                    if field.kind == clang.cindex.CursorKind.FIELD_DECL:
-                        results.add(fspecialize(field))
-                        # If the field is a function pointer, gather its parameters
-                        handle_function_proto(field)
-
-            # 3) If the top-level cursor is itself a FIELD_DECL (e.g. you called
-            #    this function on the parent?), you can also handle that here:
-            elif kind == clang.cindex.CursorKind.FIELD_DECL:
-                results.add(specialize(child))
-                # If it's a function pointer, gather its parameters
-                handle_function_proto(child)
-
-            # 4) Any other AST node kinds here can be ignored or handled as needed.
-            #    The key is: we do *not* recurse deeper into references/definitions
-            #    unless it's a function pointer’s parameters, by design.
-
-        return results
-
     def _get_all_assoc(self, cursor: clang.cindex.Cursor) -> List[CCursor]:
         result = dict.fromkeys([])
         stack = [(0, cursor)]
@@ -1236,7 +1176,7 @@ class Namespace:
                     stack.append((depth+1, child))
 
                 # if cursor.spelling == "qemu_mutex_init":
-                print(f"+ {" "*depth}{current.spelling} ({hash(current)}): {child.spelling} {child.kind} {child.location}")
+                # print(f"+ {" "*depth}{current.spelling} ({hash(current)}): {child.spelling} {child.kind} {child.location}")
 
                 if (child.kind in TYPE_REFS or
                         (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
@@ -1248,7 +1188,7 @@ class Namespace:
                         continue
 
                     spec = specialize(decl)
-                    print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
+                    # print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
 
                     # Check to avoid parsing the same type multiple times.
                     # Greatly reduces the time required
@@ -1256,10 +1196,10 @@ class Namespace:
                         utt = decl.underlying_typedef_type
                         utt = utils.get_underlying_type(utt)[0]
 
-                        if spec.name == "gboolean":
-                            print(f"GS: {utt.kind}")
-                            s = [f"{k.spelling} {k.kind}" for k in decl.get_children()]
-                            print(f"  {" "*depth}! {spec} {utt.kind}: {" ".join(s)}")
+                        # if spec.name == "gboolean":
+                        #     print(f"GS: {utt.kind}")
+                        #     s = [f"{k.spelling} {k.kind}" for k in decl.get_children()]
+                        #     print(f"  {" "*depth}! {spec} {utt.kind}: {" ".join(s)}")
                         if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
                             stack.append((depth+1, decl))
                             # A function prototype can be typedefed but is not an lvalue reference
