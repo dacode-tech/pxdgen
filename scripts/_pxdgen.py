@@ -178,6 +178,8 @@ class PxdGen:
                             namespace_aggregator[ns] = set()
                         namespace_aggregator[ns].update(lines)
                 except Exception as exc:
+                    import traceback
+                    traceback.print_exception(type(exc), exc, exc.__traceback__)
                     px_log(f"Error: file={file}, exc={exc}")
 
         # If output is specified, write out __init__.pxd files for each namespace

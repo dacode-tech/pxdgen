@@ -201,7 +201,6 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
 
 class CCursor:
     def __init__(self, cursor: clang.cindex.Cursor):
-        self._location = None
         self.cursor = cursor
         self._address = "::".join((self.location, self.name)).strip("::")
 
@@ -281,9 +280,7 @@ class CCursor:
 
     @property
     def location(self) -> str:
-        if self._location is None:
-            self._location = utils.get_cursor_location(self.cursor)
-        return self._location
+        return utils.get_cursor_location(self.cursor)
 
     @property
     def address(self) -> str:
@@ -933,31 +930,21 @@ class Namespace:
         self.use_whitelist = use_whitelist
         self.class_space = all(utils.is_cppclass(c) for c in cursors)
 
-        dependee = set()
+        dependee = dict.fromkeys([])
         dependencies = set()
-        for cursor in self.cursors:
-            for children in cursor:
-                if os.path.abspath(children.location.file.name) == self.main_header:
-                    dependee.add(children)
-                    # dependee.add(specialize(children))
-
-        for d in dependee:
-            dependencies.update(dict.fromkeys(self._get_all_assoc(d)))
-#            dependencies.update(d.associated_types)
-
-        # print("ABC", [f"{d.name} {d.location}" for d in dependencies])
-
         for cursor in self.cursors:
             for children in cursor:
                 if not self._child_filter(children):
                     continue
                 if os.path.abspath(children.location.file.name) == self.main_header:
-                    self.children.append(children)
-                elif children in dependencies:
-                # elif specialize(children) in dependencies:
-                    self.children.append(children)
-        # for c in self.children:
-        #     print(c.location.file.name, c.spelling)
+                    dependee[children] = None
+                else:
+                    dependencies.add(children)
+
+        for d, _ in dependee.items():
+            dependencies.update(dict.fromkeys(self._get_all_assoc(d, False)))
+#            dependencies.update(d.associated_types)
+        self.children = list(dependee.keys())
 
         self.declared_types = dict.fromkeys([])
         self.project_imports = dict.fromkeys([])
@@ -1164,7 +1151,7 @@ class Namespace:
         except AttributeError:
             return False
 
-    def _get_all_assoc(self, cursor: clang.cindex.Cursor) -> List[CCursor]:
+    def _get_all_assoc(self, cursor: clang.cindex.Cursor, do_specialize: bool = True) -> List[CCursor]:
         result = dict.fromkeys([])
         stack = [(0, cursor)]
 
@@ -1206,6 +1193,9 @@ class Namespace:
                             if utt.kind == clang.cindex.TypeKind.FUNCTIONPROTO:
                                 pass
 #                        stack.append((depth+1, decl))
-                        result[spec] = None
+                        if do_specialize:
+                            result[spec] = None
+                        else:
+                            result[decl] = None
 
         return result.keys()
