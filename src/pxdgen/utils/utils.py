@@ -488,7 +488,7 @@ def get_import_string(importer: clang.cindex.Cursor, importee: clang.cindex.Curs
             print(f"Warning: No file found for {importer.location} or {importee.location}")
             return None
         if importer_file.name == importee_file.name or importee_file.name == default:
-            print(f"Warning: {importer.location} == {importee.location}")
+            print(f"Warning: {importee.spelling} {importer.location} == {importee.location}")
             return None
 
         try:
