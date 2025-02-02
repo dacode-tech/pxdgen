@@ -938,21 +938,44 @@ class Namespace:
                     continue
                 if os.path.abspath(children.location.file.name) == self.main_header:
                     dependee[children] = None
-                else:
-                    dependencies.add(children)
+                # else:
+                #     dependencies.add(children)
 
-        for d, _ in dependee.items():
-            dependencies.update(dict.fromkeys(self._get_all_assoc(d, False)))
+        # for d, _ in dependee.items():
+        #     dependencies.update(dict.fromkeys(self._get_all_assoc(d, False)))
 #            dependencies.update(d.associated_types)
         self.children = list(dependee.keys())
-
+        self.forward_declarations = dict.fromkeys([])
         self.declared_types = dict.fromkeys([])
         self.project_imports = dict.fromkeys([])
-        self.forward_declarations = dict.fromkeys([])
+
+        # print("====================")
+        # for d in dependencies:
+        #     print(f"{d.spelling} {d.kind} {d.location}")
+        print("====================")
+        for d, _ in dependee.items():
+            print(f"{d.spelling} {d.kind} {d.location}")
+        print("====================")
+        for children, _ in dependee.items():
+            dependencies = self._get_all_assoc(children, False)
+            for d in dependencies:
+                if d in dependee:
+                    continue
+                if not self._child_filter(d):
+                    continue
+                t = specialize(d)
+                if d.location.file and os.path.abspath(d.location.file.name) in self.valid_headers or STD_IMPORTS.get(t.address):
+                    print(f"I: {d.spelling} {os.path.abspath(d.location.file.name)}")
+                    self.project_imports[t] = children
+                else:
+                    print(f"F: {d.spelling} {os.path.abspath(d.location.file.name)}")
+                    self.forward_declarations[t] = None
+        print("====================")
 
         processed = set()
         # First pass - collect all declarations
         for child in self.children:
+            continue
             # print(f">> {child.spelling} {child.location}")
             if child.location.file.name == self.main_header:
                 if child.is_definition():
@@ -976,7 +999,7 @@ class Namespace:
                 #     print("ADD-1", child.spelling, child.kind, child.location)
 
             # Collect associated types for import/forward analysis
-            for t in self._get_all_assoc(child):
+            for t in []: # self._get_all_assoc(child):
                 if t in processed:
                     continue
                 processed.add(t)
@@ -1114,6 +1137,7 @@ class Namespace:
                 packed = self.recursive
 
             default = self.main_header if self.recursive else None
+            # print(child, t.cursor, t.address)
             res = utils.get_import_string(child, t.cursor, packed, self.search_paths, default)
             # print(child.location, child.spelling, "[", t.file, "]", res)
 
@@ -1155,6 +1179,7 @@ class Namespace:
         result = dict.fromkeys([])
         stack = [(0, cursor)]
 
+        print("##################")
         while len(stack):
             depth, current = stack.pop()
 
@@ -1163,7 +1188,7 @@ class Namespace:
                     stack.append((depth+1, child))
 
                 # if cursor.spelling == "qemu_mutex_init":
-                # print(f"+ {" "*depth}{current.spelling} ({hash(current)}): {child.spelling} {child.kind} {child.location}")
+                print(f"+ {" "*depth}{current.spelling} ({hash(current)}): {child.spelling} {child.kind} {child.location}")
 
                 if (child.kind in TYPE_REFS or
                         (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
@@ -1172,10 +1197,11 @@ class Namespace:
                     decl = child.get_definition()
 
                     if decl is None:
+                        print(f"  {" "*depth} --- no decl")
                         continue
 
                     spec = specialize(decl)
-                    # print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
+                    print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
 
                     # Check to avoid parsing the same type multiple times.
                     # Greatly reduces the time required
