@@ -75,24 +75,24 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     if namespace:
         forward_decls = dict.fromkeys(namespace.forward_decls)
 
-    for child in children:
-        # if "sigset_t" in child.name:
-        # print(f"Assoc: {child.name} {child.cursor.location}")
-        if child.forward:
-            if not namespace:
-                forward_decls[child] = None
-        elif child.anonymous:
-            anonymous_decls[child] = None
-        elif child.cursor.kind in ANON_KINDS:
-            declared_types.add(child.name)
-        for assoc in CCursor._base_assoc_types(child.cursor):
-            if assoc.forward:
-                if not namespace:
-                    forward_decls[assoc] = None
-            elif assoc.anonymous:
-                anonymous_decls[assoc] = None
-            elif assoc.cursor.kind in ANON_KINDS:
-                declared_types.add(assoc.name)
+    # for child in children:
+    #     # if "sigset_t" in child.name:
+    #     # print(f"Assoc: {child.name} {child.cursor.location}")
+    #     if child.forward:
+    #         if not namespace:
+    #             forward_decls[child] = None
+    #     elif child.anonymous:
+    #         anonymous_decls[child] = None
+    #     elif child.cursor.kind in ANON_KINDS:
+    #         declared_types.add(child.name)
+    #     for assoc in CCursor._base_assoc_types(child.cursor):
+    #         if assoc.forward:
+    #             if not namespace:
+    #                 forward_decls[assoc] = None
+    #         elif assoc.anonymous:
+    #             anonymous_decls[assoc] = None
+    #         elif assoc.cursor.kind in ANON_KINDS:
+    #             declared_types.add(assoc.name)
 
     forward_decls = list(forward_decls.keys())
     anonymous_decls = list(anonymous_decls.keys())
@@ -933,136 +933,20 @@ class Namespace:
         self.use_whitelist = use_whitelist
         self.class_space = all(utils.is_cppclass(c) for c in cursors)
 
-        dependee = dict.fromkeys([])
         for cursor in self.cursors:
             for children in cursor:
                 if not self._child_filter(children):
                     continue
                 if os.path.abspath(children.location.file.name) == self.main_header:
                     self.children[children] = None
-                    dependee[children] = None
 
-        # for d, _ in dependee.items():
-        #     dependencies.update(dict.fromkeys(self._get_all_assoc(d, False)))
-#            dependencies.update(d.associated_types)
-
-        # print("====================")
-        # for d in dependencies:
-        #     print(f"{d.spelling} {d.kind} {d.location}")
         print("====================")
         for d in self.children.keys():
-            print(f"{d.spelling} {d.kind} {d.location}")
+            print(f"C: {d.spelling} {d.kind} {d.location}")
         print("====================")
         for child in self.children.keys():
             self._fill_declarations(child)
         print("====================")
-
-        if False:
-            # print("====================")
-            # for d, _ in dependee.items():
-            #     print(f"{d.spelling} {d.kind} {d.location}")
-            # print("====================")
-            for children, _ in dependee.items():
-                dependencies = self._get_all_assoc(children, False)
-                for d in dependencies:
-                    if d in dependee:
-                        continue
-                    if not self._child_filter(d):
-                        continue
-                    t = specialize(d)
-                    if d.location.file and os.path.abspath(d.location.file.name) in self.valid_headers or STD_IMPORTS.get(t.address):
-                        print(f"I: {d.spelling} {d.kind} {type(specialize(d))}")
-                        # self.project_imports[t] = children
-                    else:
-                        print(f"F: {d.spelling} {type(specialize(d))} {os.path.abspath(d.location.file.name) if d.location.file else ''}")
-                        # self.forward_declarations[t] = None
-            print("====================")
-
-
-        processed = set()
-        # First pass - collect all declarations
-        for child in self.children:
-            continue
-            # print(f">> {child.spelling} {child.location}")
-            if child.location.file.name == self.main_header:
-                if child.is_definition():
-                    self.declared_types[specialize(child)] = None
-                    if child.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
-                        underlying_type = utils.get_underlying_type(child.underlying_typedef_type)[0]
-                        underlying_decl = underlying_type.get_declaration()
-                        ut_file = underlying_decl.location.file or ""
-                        # if child.spelling == "Error":
-                        #     print("ADD-0", underlying_type.kind, underlying_type.spelling, underlying_decl.kind, underlying_decl.spelling, underlying_decl.is_definition(), utils.is_forward_decl(underlying_decl), underlying_decl.location)
-                        if ut_file: # .is_definition():
-                            ut_file = os.path.abspath(ut_file.name)
-                            if ut_file != self.main_header and ut_file in self.valid_headers:
-                                self.project_imports[specialize(underlying_decl)] = child
-                            self.declared_types[underlying_decl] = None
-                            continue
-                elif utils.is_forward_decl(child):
-                    self.forward_declarations[specialize(child)] = None
-
-                # if child.spelling in ("pthread_mutex_t", "Error"):
-                #     print("ADD-1", child.spelling, child.kind, child.location)
-
-            # Collect associated types for import/forward analysis
-            for t in []: # self._get_all_assoc(child):
-                if t in processed:
-                    continue
-                processed.add(t)
-
-                # print(f"   >> {t.name} {t.cursor.kind} {t.location}")
-                # if t.name in ("pthread_mutex_t", "Error"):
-                #     print("SKIP", t.name, t.cursor.kind, child.is_definition(), t.is_definition, t.forward, t.cursor.location)
-                # if (
-                #     child.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
-                #     # child.spelling == t.name and
-                #     child in self.declared_types
-                # ):
-                #     self.declared_types[t] = None
-                #     break
-
-                if t in self.declared_types:
-                    continue
-
-                t_file = t.file or ""
-                addr = t.address
-
-                candidate_type = (
-                    addr not in IGNORED_IMPORTS and
-                    addr not in REPLACED_IMPORTS 
-                )
-
-                # if t.name in ("pthread_mutex_t", "Error"):
-                #     print("ADD-2", t.name, t.cursor.kind, child.spelling, child.kind, t.location,
-                #           child.kind == clang.cindex.CursorKind.TYPEDEF_DECL,
-                #         #   child.spelling == t.name,
-                #           child in self.declared_types)
-
-                # Always check main header first
-                if t_file == self.main_header:
-                    if t.is_definition:
-                        self.declared_types[t] = None
-                    elif t.forward:
-                        # Prioritize main header forward declarations over project imports
-                        self.forward_declarations[t] = None
-                    continue
-
-                if t.is_definition:
-                    if t_file in self.valid_headers:
-                        # if t.name in ("pthread_mutex_t", "Error"):
-                        #     print("IMP-1", t.name, t.cursor.kind, t.location)
-                        self.project_imports[t] = child
-                        # self.forward_declarations[t] = None
-                    elif STD_IMPORTS.get(addr) is not None:
-                        self.project_imports[t] = child
-                    elif candidate_type:
-                        self.forward_declarations[t] = None
-                elif candidate_type and t_file not in self.valid_headers:
-                    self.forward_declarations[t] = None
-
-        del processed
-        # print("FORWARD", self.forward_declarations)
 
     @property
     def has_declarations(self) -> bool:
@@ -1167,19 +1051,6 @@ class Namespace:
             return False
         try:
             return child.location.file is not None
-#            file_name = os.path.abspath(child.location.file.name)
-            return True
-            if "gpointer" == child.spelling:
-                print(f"QEnumLookup: {child.spelling} {child.kind} {child.location}",
-                self.recursive and not self.use_whitelist,
-                self.recursive and self.use_whitelist and file_name in self.valid_headers,
-                file_name == self.main_header
-                )
-            return (
-                self.recursive and not self.use_whitelist or
-                self.recursive and self.use_whitelist and file_name in self.valid_headers or
-                file_name == self.main_header
-            )
         except AttributeError:
             print(f"SKIP attr error {child.spelling} {child.kind} {child.location.file}")
             return False
@@ -1191,12 +1062,15 @@ class Namespace:
         while len(stack):
             depth, current = stack.pop()
 
+            # if current.spelling == "pthread_mutex_t":
+            #     print(f"I-: pthread_mutex_t({depth}) {current.kind} -- {current.__hash__()} {current.location}")
+
             for child in current.get_children():
                 if child.kind not in (clang.cindex.CursorKind.COMPOUND_STMT, clang.cindex.CursorKind.PAREN_EXPR):
-                    stack.append((depth+1, child))
+                    if depth == 0 or self.main_header == str(child.location.file):
+                        stack.append((depth if self.main_header == str(child.location.file) else depth+1, child))
 
-                # if cursor.spelling == "qemu_mutex_init":
-                print(f"+ {" "*depth}{current.spelling}: {child.spelling} {child.kind} {child.location}")
+                print(f"+ {" "*depth}{current.spelling}({depth},{self.main_header == str(child.location.file)}): {child.spelling} {child.kind} {str(child.location.file)}")
 
                 if (child.kind in TYPE_REFS or
                         (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
@@ -1205,8 +1079,12 @@ class Namespace:
                     decl = child.get_definition()
 
                     if decl is None:
-                        # stack.append((depth+1, child))
-                        # self.forward_declarations[specialize(child)] = None
+                        print(f"== {current.spelling}: {child.spelling} {child.kind} {child.location} {child.referenced.location.file}")
+                        if child.kind in TYPE_REFS:
+                            self.forward_declarations[specialize(child.referenced)] = None
+                        continue
+
+                    if decl in self.children:
                         continue
 
                     spec = specialize(decl)
@@ -1240,61 +1118,23 @@ class Namespace:
                         continue
 
                     if decl.location.file and os.path.abspath(decl.location.file.name) in self.valid_headers or STD_IMPORTS.get(spec.address):
-                        print(f"I: {decl.spelling} {hash(spec)} {os.path.abspath(decl.location.file.name)}")
+                        associated = spec._base_assoc_types(decl)
+                        found = False
+                        for a in associated:
+                            if a.cursor in self.children:
+                                found = True
+                                continue
+                        # Skip associated type that is defined in the current header
+                        if found:
+                            continue
+                        print(f"I: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
                         self.project_imports[spec] = current
                     else:
                         if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
-                            stack.append((depth+1, decl))
-                        print(f"F: {decl.spelling} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
+                            if depth == 0 or self.main_header == str(decl.location.file):
+                                stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
+                        print(f"F: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
                         self.forward_declarations[spec] = None
-
-    def _get_all_assoc(self, cursor: clang.cindex.Cursor, do_specialize: bool = True) -> List[CCursor]:
-        result = dict.fromkeys([])
-        stack = [(0, cursor)]
-
-        print("##################")
-        while len(stack):
-            depth, current = stack.pop()
-
-            for child in current.get_children():
-                if child.kind not in (clang.cindex.CursorKind.COMPOUND_STMT, clang.cindex.CursorKind.PAREN_EXPR):
-                    stack.append((depth+1, child))
-
-                # if cursor.spelling == "qemu_mutex_init":
-                print(f"+ {" "*depth}{current.spelling} ({hash(current)}): {child.spelling} {child.kind} {child.location}")
-
-                if (child.kind in TYPE_REFS or
-                        (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
-                         child.kind in STRUCTURED_DATA_KINDS and
-                         child.spelling)):
-                    decl = child.get_definition()
-
-                    if decl is None:
-                        print(f"  {" "*depth} --- no decl")
-                        continue
-
-                    spec = specialize(decl)
-                    print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
-
-                    # Check to avoid parsing the same type multiple times.
-                    # Greatly reduces the time required
-                    if spec not in result:
-                        utt = decl.underlying_typedef_type
-                        utt = utils.get_underlying_type(utt)[0]
-
-                        # if spec.name == "gboolean":
-                        #     print(f"GS: {utt.kind}")
-                        #     s = [f"{k.spelling} {k.kind}" for k in decl.get_children()]
-                        #     print(f"  {" "*depth}! {spec} {utt.kind}: {" ".join(s)}")
-                        if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
-                            stack.append((depth+1, decl))
-                            # A function prototype can be typedefed but is not an lvalue reference
-                            if utt.kind == clang.cindex.TypeKind.FUNCTIONPROTO:
-                                pass
-#                        stack.append((depth+1, decl))
-                        if do_specialize:
-                            result[spec] = None
-                        else:
-                            result[decl] = None
-
-        return result.keys()
+                elif child.kind in ANON_KINDS and child.spelling and str(child.location.file) != self.main_header:
+                    print(f"F: {child.spelling} {child.kind} {os.path.abspath(child.location.file.name if child.location.file else "/")}")
+                    self.forward_declarations[specialize(child)] = None
