@@ -940,13 +940,14 @@ class Namespace:
                 if os.path.abspath(children.location.file.name) == self.main_header:
                     self.children[children] = None
 
-        print("====================")
-        for d in self.children.keys():
-            print(f"C: {d.spelling} {d.kind} {d.location}")
-        print("====================")
+        debug = False
+        if debug:
+            print("====================")
+            for d in self.children.keys():
+                print(f"C: {d.spelling} {d.kind} {d.location}")
+            print("====================")
         for child in self.children.keys():
             self._fill_declarations(child)
-        print("====================")
 
     @property
     def has_declarations(self) -> bool:
@@ -1057,8 +1058,10 @@ class Namespace:
 
     def _fill_declarations(self, cursor: clang.cindex.Cursor):
         stack = [(0, cursor)]
+        debug = False
 
-        print("##################")
+        if debug:
+            print("##################")
         while len(stack):
             depth, current = stack.pop()
 
@@ -1070,7 +1073,8 @@ class Namespace:
                     if depth == 0 or self.main_header == str(child.location.file):
                         stack.append((depth if self.main_header == str(child.location.file) else depth+1, child))
 
-                print(f"+ {" "*depth}{current.spelling}({depth},{self.main_header == str(child.location.file)}): {child.spelling} {child.kind} {str(child.location.file)}")
+                if debug:
+                    print(f"+ {" "*depth}{current.spelling}({depth},{self.main_header == str(child.location.file)}): {child.spelling} {child.kind} {str(child.location.file)}")
 
                 if (child.kind in TYPE_REFS or
                         (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
@@ -1079,7 +1083,8 @@ class Namespace:
                     decl = child.get_definition()
 
                     if decl is None:
-                        print(f"== {current.spelling}: {child.spelling} {child.kind} {child.location} {child.referenced.location.file}")
+                        if debug:
+                            print(f"== {current.spelling}: {child.spelling} {child.kind} {child.location} {child.referenced.location.file}")
                         if child.kind in TYPE_REFS:
                             self.forward_declarations[specialize(child.referenced)] = None
                         continue
@@ -1088,7 +1093,8 @@ class Namespace:
                         continue
 
                     spec = specialize(decl)
-                    print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
+                    if debug:
+                        print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
 
                     # Check to avoid parsing the same type multiple times.
                     # Greatly reduces the time required
@@ -1120,21 +1126,31 @@ class Namespace:
                     if decl.location.file and os.path.abspath(decl.location.file.name) in self.valid_headers or STD_IMPORTS.get(spec.address):
                         associated = spec._base_assoc_types(decl)
                         found = False
+                        found2 = False
                         for a in associated:
                             if a.cursor in self.children:
                                 found = True
-                                continue
+                            if a.cursor.kind in ANON_KINDS:
+                                found2 = True
                         # Skip associated type that is defined in the current header
                         if found:
                             continue
-                        print(f"I: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
-                        self.project_imports[spec] = current
+                        if found2:
+                            if debug:
+                                print(f"I: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
+                            self.project_imports[spec] = current
+                        else:
+                            if debug:
+                                print(f"F1: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
+                            self.forward_declarations[spec] = None
                     else:
                         if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
                             if depth == 0 or self.main_header == str(decl.location.file):
                                 stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
-                        print(f"F: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
+                        if debug:
+                            print(f"F2: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
                         self.forward_declarations[spec] = None
                 elif child.kind in ANON_KINDS and child.spelling and str(child.location.file) != self.main_header:
-                    print(f"F: {child.spelling} {child.kind} {os.path.abspath(child.location.file.name if child.location.file else "/")}")
+                    if debug:
+                        print(f"F3: {child.spelling} {child.kind} {os.path.abspath(child.location.file.name if child.location.file else "/")}")
                     self.forward_declarations[specialize(child)] = None
