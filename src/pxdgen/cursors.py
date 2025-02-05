@@ -70,10 +70,19 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     declared_types = set()
 
     # print("===============")
+    # yield f"# ==== {namespace}"
     # import traceback
     # traceback.print_stack()
     if namespace:
         forward_decls = dict.fromkeys(namespace.forward_decls)
+
+    for child in children:
+        if child.anonymous and not child.forward:
+            # print(f"A: {child.name} {child.cursor.location}")
+            anonymous_decls[child] = None
+        # for assoc in CCursor._base_assoc_types(child.cursor):
+        #     if assoc.anonymous and not assoc.forward:
+        #         anonymous_decls[assoc] = None
 
     # for child in children:
     #     # if "sigset_t" in child.name:
@@ -103,14 +112,16 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
 
     for i, cursor in enumerate(anonymous_decls):
         for line in cursor.lines(name=f"pxdgen_anon_{name}_{i}", typedef=True):
-            yield prefix + line
+            yield prefix + line 
+
+    yield f"# ANON: {name} {anonymous_decls}"
     for decl in forward_decls:
         # if decl.name in declared_types:
         #     continue
-        # print(f"F: {decl.name} {decl.cursor.location}")
+        yield TAB + f"# F: {decl.name} ({hash(decl)}) {decl.cursor.kind} {decl.cursor.location}"
         count = 0
-        for line in decl.lines(typedef=True):
-            if count > 0:
+        for line in decl.lines(typedef=True, restrict=True):
+            if count > 0 and restrict:
                 yield TAB*2 + "pass"
                 break
             yield prefix + line
@@ -878,6 +889,7 @@ class Struct(CCursor):
         @return: Generator[str]
         """
         name = kwargs.get("name", self.name)
+        # restrict = kwargs.get("restrict", False)
 
         # if not self.is_definition:
         #     yield f"{self.cython_header(kwargs.get("typedef", False), name)}"
@@ -1058,15 +1070,12 @@ class Namespace:
 
     def _fill_declarations(self, cursor: clang.cindex.Cursor):
         stack = [(0, cursor)]
-        debug = False
+        debug = True
 
         if debug:
             print("##################")
         while len(stack):
             depth, current = stack.pop()
-
-            # if current.spelling == "pthread_mutex_t":
-            #     print(f"I-: pthread_mutex_t({depth}) {current.kind} -- {current.__hash__()} {current.location}")
 
             for child in current.get_children():
                 if child.kind not in (clang.cindex.CursorKind.COMPOUND_STMT, clang.cindex.CursorKind.PAREN_EXPR):
@@ -1074,7 +1083,7 @@ class Namespace:
                         stack.append((depth if self.main_header == str(child.location.file) else depth+1, child))
 
                 if debug:
-                    print(f"+ {" "*depth}{current.spelling}({depth},{self.main_header == str(child.location.file)}): {child.spelling} {child.kind} {str(child.location.file)}")
+                    print(f"+ {" "*depth}{current.spelling}({depth},{self.main_header == str(child.location.file)}): {child.is_anonymous()} {child.spelling} {child.kind} {str(child.location.file)}")
 
                 if (child.kind in TYPE_REFS or
                         (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
@@ -1104,19 +1113,6 @@ class Namespace:
                     utt = decl.underlying_typedef_type
                     utt = utils.get_underlying_type(utt)[0]
 
-                    # if spec.name == "gboolean":
-                    #     print(f"GS: {utt.kind}")
-                    #     s = [f"{k.spelling} {k.kind}" for k in decl.get_children()]
-                    #     print(f"  {" "*depth}! {spec} {utt.kind}: {" ".join(s)}")
-
-                    # if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
-                    #     stack.append((depth+1, decl))
-
-                        # A function prototype can be typedefed but is not an lvalue reference
-                        # if utt.kind == clang.cindex.TypeKind.FUNCTIONPROTO:
-                        #     pass
-#                        stack.append((depth+1, decl))
-
                     if child in self.children or spec in self.children:
                         continue
 
@@ -1124,6 +1120,8 @@ class Namespace:
                         continue
 
                     if decl.location.file and os.path.abspath(decl.location.file.name) in self.valid_headers or STD_IMPORTS.get(spec.address):
+                        if os.path.abspath(decl.location.file.name) == self.main_header:
+                            print(f"@@@ {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
                         associated = spec._base_assoc_types(decl)
                         has_associcated_children = False
                         has_anon_kinds = False
@@ -1142,7 +1140,7 @@ class Namespace:
                         else:
                             if debug:
                                 print(f"F1: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
-                            stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
+                            # stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
                             self.forward_declarations[spec] = None
                     else:
                         if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
@@ -1152,6 +1150,9 @@ class Namespace:
                             print(f"F2: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
                         self.forward_declarations[spec] = None
                 elif child.kind in ANON_KINDS and child.spelling and str(child.location.file) != self.main_header:
+                    spec = specialize(child)
+                    if spec.anonymous:
+                        continue
                     if debug:
                         print(f"F3: {child.spelling} {child.kind} {os.path.abspath(child.location.file.name if child.location.file else "/")}")
-                    self.forward_declarations[specialize(child)] = None
+                    self.forward_declarations[spec] = None
