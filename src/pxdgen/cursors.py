@@ -1125,23 +1125,24 @@ class Namespace:
 
                     if decl.location.file and os.path.abspath(decl.location.file.name) in self.valid_headers or STD_IMPORTS.get(spec.address):
                         associated = spec._base_assoc_types(decl)
-                        found = False
-                        found2 = False
+                        has_associcated_children = False
+                        has_anon_kinds = False
                         for a in associated:
                             if a.cursor in self.children:
-                                found = True
+                                has_associcated_children = True
                             if a.cursor.kind in ANON_KINDS:
-                                found2 = True
+                                has_anon_kinds = True
                         # Skip associated type that is defined in the current header
-                        if found:
+                        if has_associcated_children:
                             continue
-                        if found2:
+                        if has_anon_kinds or STD_IMPORTS.get(spec.address):
                             if debug:
                                 print(f"I: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
                             self.project_imports[spec] = current
                         else:
                             if debug:
                                 print(f"F1: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
+                            stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
                             self.forward_declarations[spec] = None
                     else:
                         if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):

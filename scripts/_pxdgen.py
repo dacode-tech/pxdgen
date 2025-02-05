@@ -156,7 +156,7 @@ class PxdGen:
         ctx = dict()
         parse_opts = clang.cindex.TranslationUnit.PARSE_DETAILED_PROCESSING_RECORD if FLAG_PARSE_DEFINES in self.flags else 0
 
-        search_paths = self.opts.project_search_path + [self.opts.relpath]
+        search_paths = self.opts.project_search_path + [self.relpath]
         search_paths = sorted(set(search_paths), reverse=True)
 
         namespace_aggregator = {}
@@ -270,6 +270,7 @@ class PxdGen:
                 header_path, module_path = utils.get_module_path_from_file(file, search_paths)
             except FileNotFoundError:
                 # If we can't find it, skip
+                px_log(f"{SEVERITY[2]}:Could not find module path for {file}", source="PxdGen")
                 continue
 
             # Build lines for the "body" of the .pxd
@@ -363,6 +364,7 @@ def main():
                       help="Specify the path to a directory containing libclang and its dependencies")
     argp.add_argument("-P", "--project-search-path",
                       action="append",
+                      default=[],
                       help="Project search path for header files")
     argp.add_argument("-v", "--verbose",
                       action="store_true",
