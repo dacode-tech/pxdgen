@@ -94,6 +94,8 @@ STD_IMPORTS = {
     "sig_handler_t": "libc.signal",
     "sig_atomic_t": "libc.signal",
     "wchar_t": "libc.stddef",
+    "size_t": "libc.stddef",
+    "ptrdiff_t": "libc.stddef",
     "int8_t": "libc.stdint",
     "int16_t": "libc.stdint",
     "int32_t": "libc.stdint",

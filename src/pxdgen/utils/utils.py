@@ -380,8 +380,8 @@ def get_relative_type_name(importer: clang.cindex.Cursor, importee: clang.cindex
 
     # If the location is equal, the imported type can be referred to directly
     # If ignored, just return
-    if importer_location == importee_location or importee_addr in IGNORED_IMPORTS:
-        return importee.spelling
+    # if importer_location == importee_location or importee_addr in IGNORED_IMPORTS:
+    #     return importee.spelling
     # Convenient replacements for special types
     if importee_addr in REPLACED_IMPORTS:
         return REPLACED_IMPORTS[importee_addr]
