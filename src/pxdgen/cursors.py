@@ -1043,7 +1043,7 @@ class Namespace:
 
         return base + namespace
 
-    def import_strings(self, include_all: bool) -> Set[str]:
+    def import_strings(self, include_all: bool) -> List[str]:
         """
         Import strings required for this namespace.
 
@@ -1051,7 +1051,7 @@ class Namespace:
         should be inculded.
         @return: A set of import strings.
         """
-        result = set()
+        result = dict.fromkeys([])
 
         for t, child in self.project_imports.items():
             if t.file not in self.valid_headers:
@@ -1059,7 +1059,7 @@ class Namespace:
                 stdpath = STD_IMPORTS.get(t.address)
 
                 if stdpath is not None:
-                    result.add(f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}")
+                    result[f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}"] = None
                     continue
 
             if self.recursive and self.use_whitelist:
@@ -1073,9 +1073,9 @@ class Namespace:
             # print(child.location, child.spelling, "[", t.file, "]", res)
 
             if res is not None:
-                result.add(res)
+                result[res] = None
 
-        return result
+        return result.keys()
 
     def _child_filter(self, child: clang.cindex.Cursor):
         """
@@ -1107,7 +1107,7 @@ class Namespace:
     def _fill_declarations(self, parent: clang.cindex.Cursor, cursor: clang.cindex.Cursor, depth: int,
                          processed_nodes: Optional[Set[int]], import_parent: clang.cindex.Cursor) -> None:
         debug = False
-        
+
         # Guard against cycles
         node_addr = hash(cursor)
         if node_addr in processed_nodes:
@@ -1201,9 +1201,13 @@ class Namespace:
                         #         print(f"{'  ' * depth}+Forward_Decl 1 ({ref_spec.name}, {hash(ref_spec)})")
                         #     ref_spec.force_forward = True
                         #     self.forward_declarations[ref_spec] = None
+                    if debug:
+                        print(f"{'  ' * depth}<<< 1 cur={cursor.spelling}")
                     return
 
                 if decl in self.children:
+                    if debug:
+                        print(f"{'  ' * depth}<<< 1.5")
                     return
 
                 decl_file = self._get_file_location(decl)
@@ -1232,19 +1236,32 @@ class Namespace:
                         if debug:
                             print(f"{'  ' * depth}+Forward_Decl 1.5 ({spec.name}, {hash(spec)})")
                         self.forward_declarations[spec] = None
+                    if debug:
+                        print(f"{'  ' * depth}<<< 2 spec={spec.name} utt={utt_decl.spelling}")
                     return
+
+                utt_spec = specialize(utt_decl)
 
                 self._fill_declarations(parent=decl, cursor=utt_decl, import_parent=cursor, depth=depth+1, processed_nodes=processed_nodes)
                 if debug:
-                    print(f"{'  ' * depth}<<<")
+                    print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
                 if STD_IMPORTS.get(spec.address) or (utt_file in self.valid_headers and utt_file != self.main_header):
                     if debug:
                         print(f"{'  ' * depth}+Imported 2 ({spec.name}, {hash(spec)})")
                     self.project_imports[spec] = cursor
+                    # if hash(spec) != hash(utt_spec):
+                    #     if debug:
+                    #         print(f"{'  ' * depth}+Forward_Decl 2.1 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
+                    #     self.forward_declarations[utt_spec] = None
                 elif decl_file not in self.valid_headers:
                     spec.force_forward = True
+                    utt_spec.force_forward = True
+                    if hash(spec) != hash(utt_spec) and utt_spec.cursor.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
+                        if debug:
+                            print(f"{'  ' * depth}+Forward_Decl 2.2 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
+                        self.forward_declarations[utt_spec] = None
                     if debug:
-                        print(f"{'  ' * depth}+Forward_Decl 2 ({spec.name}, {hash(spec)})")
+                        print(f"{'  ' * depth}+Forward_Decl 2 ({spec.name} [{spec.cursor.kind}] {hash(spec)})")
                     self.forward_declarations[spec] = None
             else:
                 if debug:
@@ -1273,6 +1290,11 @@ class Namespace:
                 print(f"{'  ' * depth}Others({len(processed_nodes)}): {cursor.spelling}({hash(cursor)}) [{cursor.kind}] {cursor.location}")
                 print(f"{'  ' * depth}+Forward_Decl 4 ({spec.name})")
             self.forward_declarations[spec] = None
+            if debug:
+                print(f"{'  ' * depth}<<< 4")
+
+
+
 
     def _fill_declarations2(self, cursor: clang.cindex.Cursor):
         stack = [(0, cursor)]

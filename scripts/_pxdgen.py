@@ -249,7 +249,7 @@ class PxdGen:
             if not pxspace.has_declarations:
                 continue
 
-            imports = set()
+            imports = list()
             fwd_code = TabWriter()
             body_code = TabWriter()
 
@@ -262,8 +262,7 @@ class PxdGen:
             else:
                 # normal imports if we are actually writing .pxd
                 if self.opts.output or not self.opts.recursive or (self.opts.recursive and self.opts.whitelist):
-                    for i in pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive):
-                        imports.add(i)
+                    imports = pxspace.import_strings(FLAG_IMPORT_ALL in self.flags or self.opts.recursive)
 
             # Figure out correct pxd path
             try:
@@ -282,7 +281,8 @@ class PxdGen:
             if not self.opts.output:
                 # In "stdout mode," there's no aggregator for __init__ files,
                 # but let's still handle it consistently. We'll return empty aggregator lines.
-                for imp in sorted(imports):
+                # NOTE: Do not sort imports while import order matter for dependant types
+                for imp in imports:
                     print(imp)
                 print()
                 if FLAG_EXTRA_DECLS in self.flags:
@@ -302,7 +302,8 @@ class PxdGen:
 
             # Write the .pxd
             with open(out_file, "w") as f:
-                for imp in sorted(imports):
+                # NOTE: Do not sort imports while import order matter for dependant types
+                for imp in imports:
                     f.write(imp + "\n")
                 f.write("\n")
 
