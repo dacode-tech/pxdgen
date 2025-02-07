@@ -936,7 +936,7 @@ class Struct(CCursor):
         @return: str.
         """
         return "{}{} {}{}:".format(
-            "cdef " if typedef and not self.is_cppclass else '',
+            "ctypedef " if typedef and not self.is_cppclass else '',
             "cppclass" if self.is_cppclass else "struct",
             name,
             self._tmpl_params
@@ -1227,10 +1227,14 @@ class Namespace:
                     print(f"{'  ' * depth}Skip in_imports={spec in self.project_imports} in_fwd={spec in self.forward_declarations} no_decl={utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND}")
                     return
                 if utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND:
-                    if (decl_file in self.valid_headers and decl_file != self.main_header and decl.kind in ANON_KINDS) or STD_IMPORTS.get(spec.address):
+                    if STD_IMPORTS.get(spec.address) or (decl_file in self.valid_headers and decl_file != self.main_header and decl.kind in ANON_KINDS):
                         if debug:
                             print(f"{'  ' * depth}+Import 1.5 ({spec.name}, {hash(spec)})")
-                        self.project_imports[spec] = import_parent
+                        if STD_IMPORTS.get(spec.address):
+                            self.project_imports[spec] = import_parent
+                        else:
+                            spec.force_forward = True
+                            self.forward_declarations[spec] = None
                     elif not STD_IMPORTS.get(spec.address):
                         spec.force_forward = True
                         if debug:
@@ -1247,8 +1251,12 @@ class Namespace:
                     print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
                 if STD_IMPORTS.get(spec.address) or (utt_file in self.valid_headers and utt_file != self.main_header):
                     if debug:
-                        print(f"{'  ' * depth}+Imported 2 ({spec.name}, {hash(spec)})")
-                    self.project_imports[spec] = cursor
+                        print(f"{'  ' * depth}+Imported 2 ({spec.name}, {hash(spec)}, utt_cur={hash(utt_spec.cursor)})")
+                    if STD_IMPORTS.get(spec.address):
+                        self.project_imports[spec] = cursor
+                    else:
+                        utt_spec.force_forward = True
+                        self.forward_declarations[utt_spec] = None
                     # if hash(spec) != hash(utt_spec):
                     #     if debug:
                     #         print(f"{'  ' * depth}+Forward_Decl 2.1 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
@@ -1270,7 +1278,11 @@ class Namespace:
                 if STD_IMPORTS.get(spec.address) or (cursor_file in self.valid_headers and cursor_file != self.main_header):
                     if debug:
                         print(f"{'  ' * depth}+Imported 3 ({spec.name}, {hash(spec)})")
-                    self.project_imports[spec] = parent
+                    if STD_IMPORTS.get(spec.address):
+                        self.project_imports[spec] = parent
+                    else:
+                        spec.force_forward = True
+                        self.forward_declarations[spec] = None
                 elif cursor.kind in ANON_KINDS and cursor_file in self.valid_headers:
                     spec.force_forward = True
                     if debug:
