@@ -50,6 +50,38 @@ def px_log(*args, source: str = "PxdGen"):
     print(f"{source:.<15}", *args, sep='', file=sys.stderr)
 
 
+def _mp_context():
+    """
+    Start method for the worker pool.
+
+    Python 3.14 changed the Linux default from 'fork' to 'forkserver'.
+    On Linux, request 'fork' again so the workers run exactly as they did
+    before 3.14, with the parent's libclang configuration (-L) and Cursor
+    extensions inherited. Elsewhere keep the platform default: macOS
+    defaults to 'spawn' because fork is unsafe there, and Windows has no
+    fork. Workers that are not forked repeat the setup in _init_worker().
+
+    @return: A multiprocessing context, or None for the platform default.
+    """
+    if sys.platform.startswith("linux"):
+        return multiprocessing.get_context("fork")
+    return None
+
+
+def _init_worker(libs):
+    """
+    Worker initializer: repeat the parent's libclang setup in workers that
+    were not forked from it (spawn/forkserver). A no-op in effect for
+    forked workers, where the library is already loaded.
+
+    @param libs: The -L directory, or None.
+    """
+    if libs and not clang.cindex.Config.loaded:
+        clang.cindex.Config.set_library_path(libs)
+    from pxdgen.extensions import load_extensions
+    load_extensions()
+
+
 class PxdGen:
     def __init__(self, program_options: argparse.Namespace):
         """
@@ -103,6 +135,11 @@ class PxdGen:
 
         if program_options.language:
             clang_args += ["-x", program_options.language]
+
+        # --clang-arg: passed verbatim, in command-line order, after every
+        # argument mapped above. Callers building the options namespace by
+        # hand may omit the attribute.
+        clang_args += getattr(program_options, "clang_passthrough", None) or []
 
         self.clang_args = clang_args
         self.opts = program_options
@@ -161,26 +198,41 @@ class PxdGen:
 
         namespace_aggregator = {}
 
-        with ProcessPoolExecutor(max_workers=self.opts.nproc) as executor:
-            futures = {}
-            for file in to_parse:
-                futures[executor.submit(self._parse_file_write_direct,
-                                        file, valid_headers, parse_opts, search_paths)] = file
+        def merge(file, get_result):
+            try:
+                # Each worker returns aggregator info for the namespaces in that file
+                per_file_agg = get_result()
+                # Merge aggregator lines into our global aggregator
+                for ns, lines in per_file_agg.items():
+                    if ns not in namespace_aggregator:
+                        namespace_aggregator[ns] = set()
+                    namespace_aggregator[ns].update(lines)
+            except Exception as exc:
+                import traceback
+                traceback.print_exception(type(exc), exc, exc.__traceback__)
+                px_log(f"Error: file={file}, exc={exc}")
 
-            for fut in as_completed(futures):
-                file = futures[fut]
-                try:
-                    # Each worker returns aggregator info for the namespaces in that file
-                    per_file_agg = fut.result()
-                    # Merge aggregator lines into our global aggregator
-                    for ns, lines in per_file_agg.items():
-                        if ns not in namespace_aggregator:
-                            namespace_aggregator[ns] = set()
-                        namespace_aggregator[ns].update(lines)
-                except Exception as exc:
-                    import traceback
-                    traceback.print_exception(type(exc), exc, exc.__traceback__)
-                    px_log(f"Error: file={file}, exc={exc}")
+        # In-process path for -j 1: no worker processes, so the parent's
+        # libclang configuration and extensions apply directly and tests can
+        # call the generator without a process pool. -f safe keeps the pool:
+        # its os._exit(1) on a clang error ends only the worker, and the run
+        # still exits 0, as before the in-process path existed.
+        if self.opts.nproc == 1 and FLAG_ERROR_EXIT not in self.flags:
+            for file in to_parse:
+                merge(file, lambda: self._parse_file_write_direct(
+                    file, valid_headers, parse_opts, search_paths))
+        else:
+            with ProcessPoolExecutor(max_workers=self.opts.nproc,
+                                     mp_context=_mp_context(),
+                                     initializer=_init_worker,
+                                     initargs=(self.opts.libs,)) as executor:
+                futures = {}
+                for file in to_parse:
+                    futures[executor.submit(self._parse_file_write_direct,
+                                            file, valid_headers, parse_opts, search_paths)] = file
+
+                for fut in as_completed(futures):
+                    merge(futures[fut], fut.result)
 
         # If output is specified, write out __init__.pxd files for each namespace
         if self.opts.output:
@@ -324,14 +376,41 @@ class PxdGen:
         return aggregator_data
 
 
-def main():
-    """
-    Entry point for PxdGen CLI.
+CLANG_ARG = "--clang-arg"
 
-    @return: None
-    """
-    args = sys.argv[1:]
 
+def normalize_clang_args(args: list[str]) -> list[str]:
+    """
+    Join each `--clang-arg VALUE` pair into `--clang-arg=VALUE`.
+
+    argparse refuses a separate value that starts with '-' (for example
+    `--clang-arg -isystem`), which is the common case for compiler flags.
+    The joined form is accepted as is, so both spellings work.
+
+    @param args: Command line arguments, without the program name.
+    @return: The arguments with every separate --clang-arg value joined.
+    """
+    out = list()
+    i = 0
+    while i < len(args):
+        if args[i] == "--":
+            out += args[i:]
+            break
+        if args[i] == CLANG_ARG and i + 1 < len(args):
+            out.append(f"{CLANG_ARG}={args[i + 1]}")
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """
+    Build the PxdGen command line parser.
+
+    @return: The parser.
+    """
     argp = argparse.ArgumentParser(description="A tool that converts C/C++ headers to pxd files")
     argp.add_argument("header",
                       help="Path to C/C++ header file or project directory to parse")
@@ -378,8 +457,36 @@ def main():
     argp.add_argument("-j", "--nproc",
                       type=int,
                       default=multiprocessing.cpu_count(),
-                      help="Number of parallel processes to use for parsing headers")
+                      help="Number of parallel processes to use for parsing headers "
+                           "(1 parses in-process, without a worker pool, unless -f safe is set)")
+    argp.add_argument(CLANG_ARG,
+                      dest="clang_passthrough",
+                      metavar="ARG",
+                      action="append",
+                      default=[],
+                      help="Pass ARG to Clang verbatim; repeatable, kept in order and "
+                           "appended after the arguments built from -I/-P/-i/-D/-x. "
+                           "Give each token of a multi-token option separately, e.g. "
+                           "--clang-arg=-isystem --clang-arg=/usr/include")
+    return argp
 
-    opts = argp.parse_args(args)
+
+def parse_args(args: list[str]) -> argparse.Namespace:
+    """
+    Parse PxdGen command line arguments.
+
+    @param args: Command line arguments, without the program name.
+    @return: The parsed options.
+    """
+    return build_parser().parse_args(normalize_clang_args(args))
+
+
+def main():
+    """
+    Entry point for PxdGen CLI.
+
+    @return: None
+    """
+    opts = parse_args(sys.argv[1:])
     proc = PxdGen(opts)
     proc.run()

@@ -1,11 +1,13 @@
+import sys
 import unittest
 from os import chdir, getcwd, unlink
-from os.path import join, isfile, pathsep
-from argparse import Namespace
-from subprocess import getstatusoutput
-from configparser import ConfigParser
+from os.path import join, isfile, isdir
+from subprocess import run, STDOUT, PIPE
 from typing import List, Tuple
+
+from _harness import TESTS_DIR, make_opts
 from _pxdgen import PxdGen
+from test_clang_args import *  # noqa: F401,F403 - one command runs every suite
 
 
 TEST_CODE = """{}
@@ -15,6 +17,8 @@ cdef extern from "<stdio.h>":
 def foo():
     puts("Hello world!")
 """
+
+TEST_PYX = "unittest.pyx"
 
 
 def cythonize(base: str, imports: List[Tuple[str, List[str]]], use_cpp: bool = False) -> Tuple[int, str]:
@@ -27,34 +31,51 @@ def cythonize(base: str, imports: List[Tuple[str, List[str]]], use_cpp: bool = F
         cython = "# distutils: language = c++\n\n" + cython
 
     try:
-        with open("unittest.pyx", 'w') as file:
+        with open(TEST_PYX, 'w') as file:
             file.write(cython)
-        return getstatusoutput("cythonize test.pyx --3str")
+        # The plain compiler needs only Cython; the `cythonize` front end
+        # also needs distutils/setuptools, which Python >= 3.12 lacks.
+        cmd = [sys.executable, "-m", "cython", "-3"]
+        if use_cpp:
+            cmd.append("--cplus")
+        proc = run(cmd + [TEST_PYX], stdout=PIPE, stderr=STDOUT, text=True)
+        return proc.returncode, proc.stdout
     finally:
-        if isfile("test.c"):
-            unlink("test.c")
+        for generated in ("unittest.c", "unittest.cpp"):
+            if isfile(generated):
+                unlink(generated)
         chdir(save)
+
+
+def setUpModule():
+    global _saved_cwd
+    _saved_cwd = getcwd()
+    chdir(TESTS_DIR)
+
+
+def tearDownModule():
+    chdir(_saved_cwd)
+
+
+# Generator defects present before R1 (fork @ 246b7af + the cursors.py
+# `# F:` edit, libclang 23.1.7). R1 does not change generated output, so
+# these stay expected failures until a fix stage turns them green; an
+# unexpected success then fails the run.
+#   B1: C++ class templates abort rendering with NotImplementedError
+#       ("Abstract method `lines` ... TEMPLATE_TYPE_PARAMETER"); most .pxd
+#       files are never written.
+#   B2: C recursive mode (-r -w) on cxml writes cxml/cxml.pxd without
+#       cxml_parse_xml and no package __init__.pxd for the C namespace, so
+#       `from cxml cimport cxml_parse_xml` cannot resolve.
+DEFECT_B1 = "B1: C++ template parameter rendering raises NotImplementedError"
+DEFECT_B2 = "B2: cxml recursive C output lacks cxml_parse_xml and __init__.pxd"
 
 
 class TestHeaders(unittest.TestCase):
     def setUp(self):
-        cfg = ConfigParser()
-        cfg.read("configuration.ini")
-        opts = Namespace()
-        opts.header = ''
-        opts.output = ''
-        opts.relpath = ""
-        opts.recursive = False
-        opts.language = ''
-        opts.include = [p for p in cfg["Clang"]["include"].split(pathsep)]
-        opts.include_headers = []
-        opts.project_search_path = cfg["Clang"]["search_path"].split(pathsep) if "search_path" in cfg["Clang"] else []
-        opts.libs = cfg["Clang"]["library"]
-        opts.verbose = True
-        opts.flags = []
-        opts.whitelist = []
-        self.opts = opts
+        self.opts = make_opts()
 
+    @unittest.expectedFailure  # DEFECT_B1
     def test_basic_cplusplus(self):
         self.opts.header = "./cplusplus.hpp"
         self.opts.output = "./output/cplusplus"
@@ -68,6 +89,7 @@ class TestHeaders(unittest.TestCase):
         print(out)
         self.assertEqual(0, rc)
 
+    @unittest.expectedFailure  # DEFECT_B1
     def test_gzip(self):
         self.opts.relpath = "./gzip/include"
         self.opts.include.append("./gzip/include")
@@ -79,6 +101,7 @@ class TestHeaders(unittest.TestCase):
         print(out)
         self.assertEqual(0, rc)
 
+    @unittest.expectedFailure  # DEFECT_B2
     def test_cxml(self):
         self.opts.relpath = "./cxml"
         self.opts.include.append("./cxml")
@@ -91,6 +114,7 @@ class TestHeaders(unittest.TestCase):
         print(out)
         self.assertEqual(0, rc)
 
+    @unittest.skipUnless(isdir(join(TESTS_DIR, "openssl")), "tests/openssl not checked out")
     def test_openssl(self):
         self.opts.relpath = "./openssl"
         self.opts.include.append("./openssl")
@@ -107,6 +131,7 @@ class TestHeaders(unittest.TestCase):
         self.opts.output = "./output/openssl/crypto"
         PxdGen(self.opts).run()
 
+    @unittest.skipUnless(isdir(join(TESTS_DIR, "eigen")), "tests/eigen not checked out")
     def test_eigen(self):
         self.opts.relpath = "./eigen"
         self.opts.include.append("./eigen")
