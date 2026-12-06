@@ -8,6 +8,7 @@ from typing import List, Tuple
 from _harness import TESTS_DIR, make_opts
 from _pxdgen import PxdGen
 from test_clang_args import *  # noqa: F401,F403 - one command runs every suite
+from test_classify import *  # noqa: F401,F403
 
 
 TEST_CODE = """{}

@@ -1062,6 +1062,113 @@ class Requirement(NamedTuple):
     parent: Optional[clang.cindex.Cursor] = None
 
 
+# Declaration classification.  Each function below is the decision taken at
+# one site of the DeclCollector walk, as a pure function of facts the caller
+# has already read from the cursors: files, kinds and booleans.  They take no
+# cursor, touch no collector state and have no side effects; the caller owns
+# `seen`, the children, the membership tests on its output indexes, the
+# worklist, the emission and the debug output.  None means the site takes no
+# decision and the walk goes on.
+
+class Classification(NamedTuple):
+    """
+    The decision for one declaration.
+
+    mode:       how it is required.
+    label:      the debug label of the rule ("Forward_Decl 0", "Skip 2", ...).
+    underlying: the requirement is for the underlying typedef's declaration
+                (utt_decl), not for the declaration itself (Finish site only).
+    """
+    mode: RequirementMode
+    label: str
+    underlying: bool = False
+
+
+def forward_mode(kind: clang.cindex.CursorKind) -> RequirementMode:
+    """The forward-declaration mode for a declaration of this kind."""
+    if kind in TYPEDEF_KINDS:
+        return RequirementMode.FORWARD_TYPEDEF
+    return RequirementMode.FORWARD_OPAQUE
+
+
+def classify_context(has_import_parent: bool, import_parent_file: Optional[str],
+                     parent_kind: Optional[clang.cindex.CursorKind],
+                     valid: set) -> Optional[Classification]:
+    """Any visit: a record reached from a record outside the parsed headers."""
+    if has_import_parent and import_parent_file not in valid and parent_kind in ANON_KINDS:
+        return Classification(RequirementMode.DROP, 'Skip 1')
+    return None
+
+
+def classify_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
+                            in_imports: bool, valid: set) -> Classification:
+    """Pre-order: a record visited as the child or underlying type of a typedef."""
+    if file in valid:
+        return Classification(RequirementMode.DROP, 'Skip 2')
+    if not in_imports:
+        return Classification(forward_mode(kind), 'Forward_Decl 0')
+    return Classification(RequirementMode.DROP, 'Skip 3')
+
+
+def classify_type_ref(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
+                      std_import: bool, in_imports: bool, in_fwd: bool, utt_found: bool,
+                      valid: set, main: str) -> Optional[Classification]:
+    """
+    A type reference with a definition outside the namespace's children.
+    None: the underlying type is walked first and the Finish site decides.
+    """
+    if in_imports or in_fwd:
+        return Classification(RequirementMode.DROP, 'Skip in_imports')
+    if utt_found:
+        return None
+    if std_import:
+        return Classification(RequirementMode.STD_IMPORT, 'Import 1.5')
+    if decl_file in valid and decl_file != main and decl_kind in ANON_KINDS:
+        return Classification(forward_mode(decl_kind), 'Import 1.5')
+    return Classification(forward_mode(decl_kind), 'Forward_Decl 1.5')
+
+
+def classify_leaf(file: Optional[str], kind: clang.cindex.CursorKind, std_import: bool,
+                  valid: set, main: str) -> Optional[Classification]:
+    """A childless cursor that is not a type reference."""
+    if std_import:
+        return Classification(RequirementMode.STD_IMPORT, 'Imported 3')
+    if file in valid and file != main:
+        return Classification(forward_mode(kind), 'Imported 3')
+    if kind in ANON_KINDS and file in valid:
+        return Classification(forward_mode(kind), 'Forward_Decl 3')
+    return None
+
+
+def classify_finish(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
+                    utt_file: Optional[str], utt_kind: clang.cindex.CursorKind,
+                    std_import: bool, same_spec: bool,
+                    valid: set, main: str) -> Tuple[Classification, ...]:
+    """
+    Post-order, after the underlying type's walk: a typedef `decl` whose
+    underlying type has the declaration `utt_decl`.  Returns the decisions in
+    emission order.  `same_spec` is whether both specializations hash equal.
+    """
+    if std_import:
+        return (Classification(RequirementMode.STD_IMPORT, 'Imported 2'),)
+    if utt_file in valid and utt_file != main:
+        return (Classification(forward_mode(utt_kind), 'Imported 2', True),)
+    if decl_file not in valid:
+        alias = ()
+        if not same_spec and utt_kind == clang.cindex.CursorKind.TYPEDEF_DECL:
+            alias = (Classification(forward_mode(utt_kind), 'Forward_Decl 2.2', True),)
+        return alias + (Classification(forward_mode(decl_kind), 'Forward_Decl 2'),)
+    return ()
+
+
+def classify_record(file: Optional[str], kind: clang.cindex.CursorKind,
+                    main: str) -> Optional[Classification]:
+    """Post-children: a record with members."""
+    if file == main:
+        return None
+    return Classification(forward_mode(kind), 'Forward_Decl 4')
+
+
 class Visit(NamedTuple):
     """Worklist item: enter `cursor` (the recursive call)."""
     cursor: clang.cindex.Cursor
@@ -1116,16 +1223,24 @@ class DeclCollector:
         except (AttributeError, TypeError):
             return None
 
-    @staticmethod
-    def _forward_mode(spec: CCursor) -> RequirementMode:
-        if spec.cursor.kind in TYPEDEF_KINDS:
-            return RequirementMode.FORWARD_TYPEDEF
-        return RequirementMode.FORWARD_OPAQUE
-
-    def _require(self, spec: CCursor, mode: RequirementMode, label: str,
-                 parent: Optional[clang.cindex.Cursor] = None) -> Requirement:
-        req = Requirement(spec, mode, label, parent)
+    def _record(self, spec: CCursor, decision: Classification, depth: int,
+                parent: Optional[clang.cindex.Cursor] = None) -> Requirement:
+        """
+        Take one decision: append its Requirement and, unless it is a DROP,
+        insert it into the output index for its mode.  `parent` is kept only
+        for imports (the cursor the import string is resolved against).
+        """
+        debug = False
+        mode, label = decision.mode, decision.label
+        if debug:
+            mark = '' if mode is RequirementMode.DROP else '+'
+            print(f"{'  ' * depth}{mark}{label} ({spec.name}, {hash(spec)})")
+        req = Requirement(spec, mode, label, parent if mode in IMPORT_MODES else None)
         self.requirements.append(req)
+        if mode in IMPORT_MODES:
+            self.project_imports[spec] = req
+        elif mode in FORWARD_MODES:
+            self.forward_declarations[spec] = req
         return req
 
     def collect(self, parent: Optional[clang.cindex.Cursor], cursor: clang.cindex.Cursor, depth: int,
@@ -1162,28 +1277,21 @@ class DeclCollector:
         if debug:
             print(f"{'  ' * depth}Processing({len(self.seen)}): {cursor.spelling}({hash(cursor)}) [cursor={cursor.kind},parent={parent.kind if parent else None},iparent={import_parent.kind if import_parent else None}] is_def={cursor.is_definition()} cur_file={cursor.location}")
 
-        if import_parent and import_parent_file not in self.valid_headers and parent.kind in ANON_KINDS:
+        parent_kind = parent.kind if parent else None
+        decision = classify_context(bool(import_parent), import_parent_file, parent_kind,
+                                    self.valid_headers)
+        if decision is not None:
+            # Skip 1 records no Requirement, as before R4.
             if debug:
-                print(f"{'  ' * depth}Skip 1")
+                print(f"{'  ' * depth}{decision.label}")
             return
 
         # Pre-order: a record named only through its typedef.
-        if parent and parent.kind == clang.cindex.CursorKind.TYPEDEF_DECL and cursor.kind in ANON_KINDS:
-            if cursor_file in self.valid_headers:
-                if debug:
-                    print(f"{'  ' * depth}Skip 2")
-                self._require(specialize(cursor), RequirementMode.DROP, 'Skip 2')
-                return
-
+        if parent_kind == clang.cindex.CursorKind.TYPEDEF_DECL and cursor.kind in ANON_KINDS:
             spec = specialize(cursor)
-            if spec not in self.project_imports:
-                if debug:
-                    print(f"{'  ' * depth}+Forward_Decl 0 ({spec.name}, {hash(spec)})")
-                self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 0')
-            else:
-                if debug:
-                    print(f"{'  ' * depth}Skip 3")
-                self._require(spec, RequirementMode.DROP, 'Skip 3')
+            decision = classify_typedef_record(cursor_file, spec.cursor.kind,
+                                               spec in self.project_imports, self.valid_headers)
+            self._record(spec, decision, depth)
             return
 
         has_childrens = False
@@ -1253,29 +1361,24 @@ class DeclCollector:
         if debug:
             print(f"{'  ' * depth}Type ref: {spec.name}({hash(decl)},utt={utt.kind}) [decl={spec.cursor.kind},utt_decl={utt.kind}] decl={decl_file} spec={spec_file}")
 
-        if spec in self.project_imports or spec in self.forward_declarations:
-            print(f"{'  ' * depth}Skip in_imports={spec in self.project_imports} in_fwd={spec in self.forward_declarations} no_decl={utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND}")
-            self._require(spec, RequirementMode.DROP, 'Skip in_imports')
-            return
-        if utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND:
-            if STD_IMPORTS.get(spec.address) or (decl_file in self.valid_headers and decl_file != self.main_header and decl.kind in ANON_KINDS):
-                if debug:
-                    print(f"{'  ' * depth}+Import 1.5 ({spec.name}, {hash(spec)})")
-                if STD_IMPORTS.get(spec.address):
-                    self.project_imports[spec] = self._require(spec, RequirementMode.STD_IMPORT, 'Import 1.5', import_parent)
-                else:
-                    self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Import 1.5')
-            elif not STD_IMPORTS.get(spec.address):
-                if debug:
-                    print(f"{'  ' * depth}+Forward_Decl 1.5 ({spec.name}, {hash(spec)})")
-                self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 1.5')
-            if debug:
-                print(f"{'  ' * depth}<<< 2 spec={spec.name} utt={utt_decl.spelling}")
+        in_imports = spec in self.project_imports
+        in_fwd = spec in self.forward_declarations
+        no_decl = utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND
+        decision = classify_type_ref(decl_file, decl.kind, bool(STD_IMPORTS.get(spec.address)),
+                                     in_imports, in_fwd, not no_decl,
+                                     self.valid_headers, self.main_header)
+        if decision is None:
+            # Post-order: the decision for `decl` follows its underlying type's walk.
+            stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
+            stack.append(Visit(utt_decl, decl, cursor, depth + 1))
             return
 
-        # Post-order: the decision for `decl` follows its underlying type's walk.
-        stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
-        stack.append(Visit(utt_decl, decl, cursor, depth + 1))
+        if decision.mode is RequirementMode.DROP:
+            # 'Skip in_imports': this line goes to stdout (F8, kept as is).
+            print(f"{'  ' * depth}Skip in_imports={in_imports} in_fwd={in_fwd} no_decl={no_decl}")
+        self._record(spec, decision, depth, import_parent)
+        if debug and decision.mode is not RequirementMode.DROP:
+            print(f"{'  ' * depth}<<< 2 spec={spec.name} utt={utt_decl.spelling}")
 
     def _leaf(self, cursor: clang.cindex.Cursor, parent: Optional[clang.cindex.Cursor],
               cursor_file: Optional[str], depth: int) -> None:
@@ -1284,17 +1387,10 @@ class DeclCollector:
         if debug:
             print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
         spec = specialize(cursor)
-        if STD_IMPORTS.get(spec.address) or (cursor_file in self.valid_headers and cursor_file != self.main_header):
-            if debug:
-                print(f"{'  ' * depth}+Imported 3 ({spec.name}, {hash(spec)})")
-            if STD_IMPORTS.get(spec.address):
-                self.project_imports[spec] = self._require(spec, RequirementMode.STD_IMPORT, 'Imported 3', parent)
-            else:
-                self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Imported 3')
-        elif cursor.kind in ANON_KINDS and cursor_file in self.valid_headers:
-            if debug:
-                print(f"{'  ' * depth}+Forward_Decl 3 ({spec.name}, {hash(spec)})")
-            self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 3')
+        decision = classify_leaf(cursor_file, cursor.kind, bool(STD_IMPORTS.get(spec.address)),
+                                 self.valid_headers, self.main_header)
+        if decision is not None:
+            self._record(spec, decision, depth, parent)
 
     def _finish(self, item: Finish) -> None:
         debug = False
@@ -1310,21 +1406,11 @@ class DeclCollector:
         utt_spec = specialize(utt_decl)
         if debug:
             print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
-        if STD_IMPORTS.get(spec.address) or (utt_file in self.valid_headers and utt_file != self.main_header):
-            if debug:
-                print(f"{'  ' * depth}+Imported 2 ({spec.name}, {hash(spec)}, utt_cur={hash(utt_spec.cursor)})")
-            if STD_IMPORTS.get(spec.address):
-                self.project_imports[spec] = self._require(spec, RequirementMode.STD_IMPORT, 'Imported 2', cursor)
-            else:
-                self.forward_declarations[utt_spec] = self._require(utt_spec, self._forward_mode(utt_spec), 'Imported 2')
-        elif decl_file not in self.valid_headers:
-            if hash(spec) != hash(utt_spec) and utt_spec.cursor.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
-                if debug:
-                    print(f"{'  ' * depth}+Forward_Decl 2.2 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
-                self.forward_declarations[utt_spec] = self._require(utt_spec, self._forward_mode(utt_spec), 'Forward_Decl 2.2')
-            if debug:
-                print(f"{'  ' * depth}+Forward_Decl 2 ({spec.name} [{spec.cursor.kind}] {hash(spec)})")
-            self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 2')
+        decisions = classify_finish(decl_file, spec.cursor.kind, utt_file, utt_spec.cursor.kind,
+                                    bool(STD_IMPORTS.get(spec.address)), hash(spec) == hash(utt_spec),
+                                    self.valid_headers, self.main_header)
+        for decision in decisions:
+            self._record(utt_spec if decision.underlying else spec, decision, depth, cursor)
 
     def _finish_record(self, item: Finish) -> None:
         """Post-children: a record with members, declared outside the main header."""
@@ -1334,13 +1420,13 @@ class DeclCollector:
         cursor_file = self._get_file_location(cursor)
         if debug:
             print(f"{'  ' * depth}Structured data {cursor.kind} {cursor_file}")
-        if cursor_file == self.main_header:
+        decision = classify_record(cursor_file, cursor.kind, self.main_header)
+        if decision is None:
             return
 
         spec = specialize(cursor)
         if debug:
             print(f"{'  ' * depth}Others({len(self.seen)}): {cursor.spelling}({hash(cursor)}) [{cursor.kind}] {cursor.location}")
-            print(f"{'  ' * depth}+Forward_Decl 4 ({spec.name})")
-        self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 4')
+        self._record(spec, decision, depth)
         if debug:
             print(f"{'  ' * depth}<<< 4")

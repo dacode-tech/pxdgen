@@ -1,0 +1,226 @@
+"""
+Tests for the declaration classification seam (cursors.classify_*): one
+fixture per decision label of the DeclCollector walk.
+
+Each fixture is a small header under tests/fixtures/classify/<case>/. The
+test parses it, runs the namespace's declaration collection and asserts the
+(mode, label) the classification took, recorded at the seam, and, when the
+decision records a Requirement, the declaration it names. No pxd text is
+compared.
+
+Run from anywhere: python tests/test_classify.py (or tests/run_tests.py,
+which also runs these).
+"""
+import os
+import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+
+import clang.cindex
+
+from _harness import EXTRA_INCLUDE, FIXTURES_DIR
+import pxdgen.cursors as cursors
+from pxdgen.cursors import Classification, Namespace, RequirementMode as M
+from pxdgen.extensions import load_extensions
+
+__all__ = ["ClassifyFixtures", "ClassifyPure"]
+
+CLASSIFY_DIR = os.path.join(FIXTURES_DIR, "classify")
+SEAM = ("classify_context", "classify_typedef_record", "classify_type_ref",
+        "classify_leaf", "classify_finish", "classify_record")
+
+K = clang.cindex.CursorKind
+
+
+class Collected:
+    """The outcome of collecting one fixture's namespace."""
+
+    def __init__(self, case, valid_extra=()):
+        load_extensions()
+        case_dir = os.path.join(CLASSIFY_DIR, case)
+        self.main = os.path.join(case_dir, "main.h")
+        valid = {self.main} | {os.path.join(case_dir, h) for h in valid_extra}
+        args = ["-x", "c", "-I", case_dir] + [a for d in EXTRA_INCLUDE for a in ("-I", d)]
+        tu = clang.cindex.Index.create().parse(self.main, args)
+        errors = [d.spelling for d in tu.diagnostics if d.severity >= 3]
+        if errors:
+            raise AssertionError(f"{case}: {errors}")
+
+        self.decisions = []
+        saved = {name: getattr(cursors, name) for name in SEAM}
+
+        def spy(fn):
+            def wrapper(*a, **kw):
+                result = fn(*a, **kw)
+                for d in (result if isinstance(result, tuple) and not isinstance(result, Classification)
+                          else (result,)):
+                    if d is not None:
+                        self.decisions.append((d.mode, d.label))
+                return result
+            return wrapper
+
+        self.stdout = StringIO()
+        try:
+            for name, fn in saved.items():
+                setattr(cursors, name, spy(fn))
+            with redirect_stdout(self.stdout):
+                self.space = Namespace([tu.cursor], False, False, self.main, valid, [])
+        finally:
+            for name, fn in saved.items():
+                setattr(cursors, name, fn)
+        # Keep the TU alive as long as the cursors held by the requirements.
+        self.tu = tu
+
+    @property
+    def requirements(self):
+        """[(mode, label, kind, name)] in decision order."""
+        return [(r.mode, r.label, r.decl.cursor.kind, r.decl.cursor.spelling)
+                for r in self.space.collector.requirements]
+
+
+class ClassifyFixtures(unittest.TestCase):
+    def check(self, got, mode, label, kind=None, name=None):
+        self.assertIn((mode, label), got.decisions)
+        if kind is not None:
+            self.assertIn((mode, label, kind, name), got.requirements)
+
+    def test_forward_decl_0(self):
+        got = Collected("fd0_fd2")
+        self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "Obj")
+
+    def test_forward_decl_1_5(self):
+        got = Collected("fd15")
+        self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Ext")
+
+    def test_forward_decl_2(self):
+        got = Collected("fd0_fd2")
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Obj")
+
+    def test_forward_decl_2_2(self):
+        got = Collected("fd22")
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2.2", K.TYPEDEF_DECL, "A_t")
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "B_t")
+        # 2.2 (the underlying typedef) is taken before 2 (the typedef).
+        labels = [r[1] for r in got.requirements]
+        self.assertLess(labels.index("Forward_Decl 2.2"), labels.index("Forward_Decl 2"))
+
+    def test_forward_decl_3(self):
+        got = Collected("fd3")
+        self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Fwd")
+
+    def test_forward_decl_4(self):
+        got = Collected("fd4_skip1")
+        self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 4", K.STRUCT_DECL, "Inner")
+
+    def test_imported_2_std(self):
+        got = Collected("imp2_std")
+        self.check(got, M.STD_IMPORT, "Imported 2", K.TYPEDEF_DECL, "uint32_t")
+        self.assertIn("uint32_t", [t.name for t in got.space.project_imports])
+
+    def test_imported_2_forward(self):
+        # The requirement is for the underlying typedef, S_t, not for W.
+        got = Collected("imp2_fwd", valid_extra=["types.h"])
+        self.check(got, M.FORWARD_TYPEDEF, "Imported 2", K.TYPEDEF_DECL, "S_t")
+
+    def test_imported_3_forward(self):
+        got = Collected("imp3", valid_extra=["other.h"])
+        self.check(got, M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "Opaque")
+
+    def test_imported_3_std(self):
+        got = Collected("imp3_std")
+        self.check(got, M.STD_IMPORT, "Imported 3", K.TYPEDEF_DECL, "uint32_t")
+
+    def test_import_1_5_std(self):
+        got = Collected("imp15_std")
+        self.check(got, M.STD_IMPORT, "Import 1.5", K.TYPEDEF_DECL, "uint32_t")
+
+    def test_import_1_5_forward(self):
+        got = Collected("fd15", valid_extra=["other.h"])
+        self.check(got, M.FORWARD_OPAQUE, "Import 1.5", K.STRUCT_DECL, "Ext")
+
+    def test_skip_1(self):
+        # Skip 1 records no Requirement (as before R4); only the seam sees it.
+        got = Collected("fd4_skip1")
+        self.check(got, M.DROP, "Skip 1")
+        self.assertNotIn("Skip 1", [r[1] for r in got.requirements])
+
+    def test_skip_2(self):
+        got = Collected("skip2", valid_extra=["types.h"])
+        self.check(got, M.DROP, "Skip 2", K.STRUCT_DECL, "S")
+
+    def test_skip_3(self):
+        got = Collected("skip3")
+        self.check(got, M.STD_IMPORT, "Import 1.5", K.STRUCT_DECL, "lconv")
+        self.check(got, M.DROP, "Skip 3", K.STRUCT_DECL, "lconv")
+
+    def test_skip_in_imports(self):
+        got = Collected("skip_in_imports")
+        self.check(got, M.DROP, "Skip in_imports", K.STRUCT_DECL, "Obj")
+        # The F8 stdout line is kept as is.
+        self.assertIn("Skip in_imports=False in_fwd=True no_decl=True", got.stdout.getvalue())
+
+
+class ClassifyPure(unittest.TestCase):
+    """The seam alone: plain facts in, (mode, label) out, nothing parsed."""
+
+    MAIN = "/h/main.h"
+    VALID = frozenset({"/h/main.h", "/h/valid.h"})
+
+    def ml(self, c):
+        return None if c is None else (c.mode, c.label)
+
+    def test_context(self):
+        f = cursors.classify_context
+        self.assertEqual(self.ml(f(True, "/x/other.h", K.STRUCT_DECL, self.VALID)), (M.DROP, "Skip 1"))
+        self.assertIsNone(f(True, "/h/valid.h", K.STRUCT_DECL, self.VALID))
+        self.assertIsNone(f(True, "/x/other.h", K.FUNCTION_DECL, self.VALID))
+        self.assertIsNone(f(False, None, None, self.VALID))
+
+    def test_typedef_record(self):
+        f = cursors.classify_typedef_record
+        self.assertEqual(self.ml(f("/h/valid.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 2"))
+        self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, False, self.VALID)), (M.FORWARD_OPAQUE, "Forward_Decl 0"))
+        self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 3"))
+
+    def test_type_ref(self):
+        def f(decl_file="/x/o.h", decl_kind=K.STRUCT_DECL, std=False, in_imp=False, in_fwd=False, found=False):
+            return self.ml(cursors.classify_type_ref(decl_file, decl_kind, std, in_imp, in_fwd, found,
+                                                     self.VALID, self.MAIN))
+        self.assertEqual(f(in_fwd=True, std=True), (M.DROP, "Skip in_imports"))
+        self.assertEqual(f(in_imp=True), (M.DROP, "Skip in_imports"))
+        self.assertIsNone(f(found=True))
+        self.assertIsNone(f(found=True, std=True))
+        self.assertEqual(f(std=True, decl_kind=K.TYPEDEF_DECL), (M.STD_IMPORT, "Import 1.5"))
+        self.assertEqual(f(decl_file="/h/valid.h"), (M.FORWARD_OPAQUE, "Import 1.5"))
+        self.assertEqual(f(decl_file=self.MAIN), (M.FORWARD_OPAQUE, "Forward_Decl 1.5"))
+        self.assertEqual(f(decl_file="/h/valid.h", decl_kind=K.TYPEDEF_DECL), (M.FORWARD_TYPEDEF, "Forward_Decl 1.5"))
+
+    def test_leaf(self):
+        def f(file, kind=K.STRUCT_DECL, std=False):
+            return self.ml(cursors.classify_leaf(file, kind, std, self.VALID, self.MAIN))
+        self.assertEqual(f("/x/o.h", K.TYPEDEF_DECL, True), (M.STD_IMPORT, "Imported 3"))
+        self.assertEqual(f("/h/valid.h"), (M.FORWARD_OPAQUE, "Imported 3"))
+        self.assertEqual(f(self.MAIN), (M.FORWARD_OPAQUE, "Forward_Decl 3"))
+        self.assertIsNone(f(self.MAIN, K.FUNCTION_DECL))
+        self.assertIsNone(f("/x/o.h"))
+
+    def test_finish(self):
+        def f(decl_file="/x/o.h", utt_file="/x/o.h", utt_kind=K.TYPEDEF_DECL, std=False, same=False):
+            return [(c.mode, c.label, c.underlying) for c in cursors.classify_finish(
+                decl_file, K.TYPEDEF_DECL, utt_file, utt_kind, std, same, self.VALID, self.MAIN)]
+        self.assertEqual(f(std=True, utt_file="/h/valid.h"), [(M.STD_IMPORT, "Imported 2", False)])
+        self.assertEqual(f(utt_file="/h/valid.h", utt_kind=K.STRUCT_DECL), [(M.FORWARD_OPAQUE, "Imported 2", True)])
+        self.assertEqual(f(), [(M.FORWARD_TYPEDEF, "Forward_Decl 2.2", True),
+                               (M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
+        self.assertEqual(f(same=True), [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
+        self.assertEqual(f(utt_kind=K.STRUCT_DECL), [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
+        self.assertEqual(f(decl_file="/h/valid.h", utt_file=self.MAIN), [])
+
+    def test_record(self):
+        f = cursors.classify_record
+        self.assertIsNone(f(self.MAIN, K.STRUCT_DECL, self.MAIN))
+        self.assertEqual(self.ml(f("/x/o.h", K.UNION_DECL, self.MAIN)), (M.FORWARD_OPAQUE, "Forward_Decl 4"))
+
+
+if __name__ == "__main__":
+    unittest.main()
