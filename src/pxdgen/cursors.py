@@ -118,7 +118,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     for decl in forward_decls:
         # if decl.name in declared_types:
         #     continue
-        yield TAB + f"# F: {decl.name} ({hash(decl)}) {decl.cursor.kind} {decl.cursor.location}"
+        # yield TAB + f"# F: {decl.name} ({hash(decl)}) {decl.cursor.kind} {decl.cursor.location}"
         count = 0
         for line in decl.lines(typedef=True, restrict=True):
             if count > 0 and restrict:
