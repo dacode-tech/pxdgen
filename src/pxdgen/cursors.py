@@ -16,11 +16,12 @@
 
 from __future__ import annotations
 
+import enum
 import os
 import clang.cindex
 from . import utils
 from .constants import *
-from typing import Optional, Generator, Set, Dict, Any, Tuple, List
+from typing import Optional, Generator, Set, Dict, Any, Tuple, List, NamedTuple
 
 # WORKAROUND: add __hash__ to clang.cindex.Cursor
 clang.cindex.Cursor.__hash__ = lambda x: x.hash
@@ -65,7 +66,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
                       have restricted declarations.
     @return         : Generator[str]
     """
-    forward_decls = dict.fromkeys([])
+    forward_decls = dict()
     anonymous_decls = dict.fromkeys([])
     declared_types = set()
 
@@ -74,7 +75,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     # import traceback
     # traceback.print_stack()
     if namespace:
-        forward_decls = dict.fromkeys(namespace.forward_decls)
+        forward_decls = dict(namespace.forward_declarations)
 
     for child in children:
         if child.anonymous and not child.forward:
@@ -103,7 +104,7 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     #         elif assoc.cursor.kind in ANON_KINDS:
     #             declared_types.add(assoc.name)
 
-    forward_decls = list(forward_decls.keys())
+    forward_decls = list(forward_decls.items())
     anonymous_decls = list(anonymous_decls.keys())
     prefix = '' if restrict else TAB
 
@@ -115,12 +116,12 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
             yield prefix + line 
 
     # yield f"# process: {name} restrict={restrict}"
-    for decl in forward_decls:
+    for decl, req in forward_decls:
         # if decl.name in declared_types:
         #     continue
         # yield TAB + f"# F: {decl.name} ({hash(decl)}) {decl.cursor.kind} {decl.cursor.location}"
         count = 0
-        for line in decl.lines(typedef=True, restrict=True):
+        for line in decl.lines(typedef=True, restrict=True, mode=req.mode):
             if count > 0 and restrict:
                 yield TAB*2 + "pass"
                 break
@@ -213,7 +214,6 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
 class CCursor:
     def __init__(self, cursor: clang.cindex.Cursor):
         self.cursor = cursor
-        self._force_forward = False
         self._address = "::".join((self.location, self.name)).strip("::")
 
     def __iter__(self):
@@ -228,14 +228,6 @@ class CCursor:
 
     def __hash__(self) -> int:
         return self._address.__hash__()
-
-    @property
-    def force_forward(self):
-        return self._force_forward
-
-    @force_forward.setter
-    def force_forward(self, v: bool):
-        self._force_forward = v
 
     @property
     def is_definition(self):
@@ -307,19 +299,6 @@ class CCursor:
         return self._address
 
     @property
-    def associated_types(self) -> List[CCursor]:
-        """
-        Get the associated types within this cursor.
-
-        Example:
-        Case: std::vector<std::map<std::string, int>>
-        Result: [vector, map, string] (clang.cindex.Cursors)
-        Remarks: Int is not included as it is built-in.
-        @return: List of cursors containing the definition of each type.
-        """
-        return CCursor._base_assoc_types(self.cursor)
-
-    @property
     def unsupported(self) -> bool:
         """
         Whether this declaration uses a C++ construct
@@ -341,22 +320,6 @@ class CCursor:
 
         return utils.is_typename_unsupported(self.cursor.type)
 
-    @staticmethod
-    def _base_assoc_types(cursor: clang.cindex.Cursor) -> List[CCursor]:
-        result = dict.fromkeys([])
-
-        for child in cursor.get_children():
-            if child.kind in TYPE_REFS:
-                cdef = child.get_definition()
-                if cdef is not None:
-                    result[specialize(cdef)] = None
-                else:
-                    cdef = child.type.get_declaration()
-                    if cdef.kind != clang.cindex.CursorKind.NO_DECL_FOUND:
-                        result[specialize(cdef)] = None
-
-        return result.keys()
-
     def lines(self, **kwargs) -> Generator[str, None, None]:
         raise NotImplementedError(f"Abstract method `lines` called in CCursor abstract class with cursor {self.cursor.kind}:{self.cursor.spelling}")
 
@@ -376,22 +339,6 @@ class DataType(CCursor):
         @param cursor: Associated Clang cursor.
         """
         super().__init__(cursor)
-
-    @property
-    def associated_types(self) -> List[CCursor]:
-        """
-        Override from base class to support
-        function pointers.
-        """
-        result = dict.fromkeys(super().associated_types)
-
-        if self.is_function_pointer:
-            for child in self.cursor.get_children():
-                if child.kind == clang.cindex.CursorKind.PARM_DECL:
-                    for assoc in DataType(child).associated_types:
-                        result[assoc] = None
-
-        return result.keys()
 
     @property
     def unsupported(self) -> bool:
@@ -542,21 +489,6 @@ class Function(CCursor):
         return self.cursor.is_static_method()
 
     @property
-    def associated_types(self) -> Set[CCursor]:
-        """
-        Associated types for this function.
-
-        @return: Set[CCursor]
-        """
-        result = dict.fromkeys(super().associated_types)
-
-        for arg in self._args:
-            for assoc in arg.associated_types:
-                result[assoc] = None
-
-        return result.keys()
-
-    @property
     def unsupported(self) -> bool:
         return (
             any(arg.unsupported for arg in self._args) or
@@ -670,7 +602,7 @@ class Enumeration(CCursor):
         """
         yield Enumeration.cython_header(kwargs.get("typedef", False), kwargs.get("name", self.name))
 
-        if self.force_forward:
+        if kwargs.get("mode") in FORWARD_MODES:
             yield TAB + "pass"
             return
 
@@ -727,16 +659,6 @@ class Union(CCursor):
             if (child.kind == clang.cindex.CursorKind.FIELD_DECL and child.spelling) or child.kind in ANON_KINDS:
                 self._children.append(specialize(child))
 
-    @property
-    def associated_types(self) -> Set[CCursor]:
-        result = dict.fromkeys([])
-
-        for child in self._children:
-            for assoc in child.associated_types:
-                result[assoc] = None
-
-        return result.keys()
-
     def lines(self, **kwargs) -> Generator[str, None, None]:
         """
         The lines of this Union.
@@ -747,7 +669,7 @@ class Union(CCursor):
         """
         name = kwargs.get("name", self.name)
 
-        if not self.is_definition or self.force_forward:
+        if not self.is_definition or kwargs.get("mode") in FORWARD_MODES:
             yield Union.cython_header(kwargs.get("typedef", False), name)
             yield TAB + "pass"
             return
@@ -888,16 +810,6 @@ class Struct(CCursor):
         """
         return self._is_cppclass
 
-    @property
-    def associated_types(self) -> Set[CCursor]:
-        result = dict.fromkeys([])
-
-        for child in self._children:
-            for assoc in child.associated_types:
-                result[assoc] = None
-
-        return result.keys()
-
     def lines(self, **kwargs) -> Generator[str, None, None]:
         """
         Lines of this class/structure.
@@ -909,7 +821,7 @@ class Struct(CCursor):
         name = kwargs.get("name", self.name)
         # restrict = kwargs.get("restrict", False)
 
-        if self.force_forward:
+        if kwargs.get("mode") in FORWARD_MODES:
             yield self.cython_header(kwargs.get("typedef", False), name)
             yield TAB + "pass"
             return
@@ -962,9 +874,7 @@ class Namespace:
         self.valid_headers = valid_headers
         self.search_paths = search_paths
         self.children = dict.fromkeys([])
-        self.forward_declarations = dict.fromkeys([])
         self.declared_types = dict.fromkeys([])
-        self.project_imports = dict.fromkeys([])
         self.use_whitelist = use_whitelist
         self.class_space = all(utils.is_cppclass(c) for c in cursors)
 
@@ -982,11 +892,28 @@ class Namespace:
                 print(f"C: {d.spelling}({hash(d)}) {d.kind} {d.location}")
             print("====================")
 
-        processed_nodes = set()
+        self.collector = DeclCollector(self.main_header, self.valid_headers, self.children)
         for child in self.children.keys():
-            self._fill_declarations(parent=None, cursor=child, depth=0, processed_nodes=processed_nodes, import_parent=None)
-        # for child in self.children.keys():
-        #     self._fill_declarations2(child)
+            self._fill_declarations(parent=None, cursor=child, depth=0, import_parent=None)
+
+    # The collector owns the declaration state; the namespace reads its output
+    # indexes.  The setters rebind the collector's index (the U7 trace hook
+    # wraps these dicts per call).
+    @property
+    def forward_declarations(self) -> Dict[CCursor, Requirement]:
+        return self.collector.forward_declarations
+
+    @forward_declarations.setter
+    def forward_declarations(self, value: Dict[CCursor, Requirement]):
+        self.collector.forward_declarations = value
+
+    @property
+    def project_imports(self) -> Dict[CCursor, Requirement]:
+        return self.collector.project_imports
+
+    @project_imports.setter
+    def project_imports(self, value: Dict[CCursor, Requirement]):
+        self.collector.project_imports = value
 
     @property
     def has_declarations(self) -> bool:
@@ -1053,7 +980,8 @@ class Namespace:
         """
         result = dict.fromkeys([])
 
-        for t, child in self.project_imports.items():
+        for t, req in self.project_imports.items():
+            child = req.parent
             if t.file not in self.valid_headers:
                 # Handle if import should be done via libc/libcpp
                 stdpath = STD_IMPORTS.get(t.address)
@@ -1095,7 +1023,91 @@ class Namespace:
             print(f"SKIP attr error {child.spelling} {child.kind} {child.location.file}")
             return False
             
-    def _get_file_location(self, cursor: clang.cindex.Cursor) -> Optional[str]:
+    def _fill_declarations(self, parent: Optional[clang.cindex.Cursor], cursor: clang.cindex.Cursor, depth: int,
+                           import_parent: Optional[clang.cindex.Cursor]) -> None:
+        """
+        Collect the declarations required by one top-level child.
+
+        The walk is iterative and owned by self.collector; this method is the
+        per-root entry point.
+        """
+        self.collector.collect(parent=parent, cursor=cursor, depth=depth, import_parent=import_parent)
+
+
+class RequirementMode(enum.Enum):
+    """How a declaration referenced from the main header is satisfied."""
+    FORWARD_OPAQUE = "forward_opaque"
+    FORWARD_TYPEDEF = "forward_typedef"
+    STD_IMPORT = "std_import"
+    CIMPORT = "cimport"
+    DROP = "drop"
+
+
+FORWARD_MODES = (RequirementMode.FORWARD_OPAQUE, RequirementMode.FORWARD_TYPEDEF)
+IMPORT_MODES = (RequirementMode.STD_IMPORT, RequirementMode.CIMPORT)
+
+
+class Requirement(NamedTuple):
+    """
+    One collection decision, in the order it was taken.
+
+    decl:   the specialized declaration.
+    mode:   how it is satisfied; FORWARD_* replaces the old force_forward flag.
+    label:  the debug label of the decision site ("Forward_Decl 0", ...).
+    parent: for imports, the cursor the import string is resolved against.
+    """
+    decl: CCursor
+    mode: RequirementMode
+    label: str
+    parent: Optional[clang.cindex.Cursor] = None
+
+
+class Visit(NamedTuple):
+    """Worklist item: enter `cursor` (the recursive call)."""
+    cursor: clang.cindex.Cursor
+    parent: Optional[clang.cindex.Cursor]
+    import_parent: Optional[clang.cindex.Cursor]
+    depth: int
+
+
+class Finish(NamedTuple):
+    """Worklist item: post-order work for `cursor`, run after its pushed subtree."""
+    label: str
+    cursor: clang.cindex.Cursor
+    parent: Optional[clang.cindex.Cursor]
+    import_parent: Optional[clang.cindex.Cursor]
+    decl: Optional[clang.cindex.Cursor]
+    utt_decl: Optional[clang.cindex.Cursor]
+    depth: int = 0
+
+
+class DeclCollector:
+    def __init__(self, main_header: str, valid_headers: set, children: dict):
+        """
+        Collects the forward declarations and imports one namespace of one
+        (translation unit, main header) needs, with an explicit worklist.
+
+        @param main_header: The header file declarations are accepted from.
+        @param valid_headers: The set of headers being parsed.
+        @param children: The namespace's top-level children (read only).
+        """
+        self.main_header = main_header
+        self.valid_headers = valid_headers
+        self.children = children
+        # Keyed by clang_hashCursor (kind + first data word), as before.  All
+        # reference cursors to one declaration share that hash but differ
+        # under clang_equalCursors, so this also dedupes reference sites; a
+        # Cursor-keyed set re-visits them and changes stdout and the trace.
+        self.seen: Set[int] = set()
+        # Every decision, in order, including DROPs.
+        self.requirements: List[Requirement] = []
+        # Output indexes, in first-insertion order (the output order).  The
+        # key is the first spec inserted; the value is the latest Requirement.
+        self.forward_declarations: Dict[CCursor, Requirement] = dict.fromkeys([])
+        self.project_imports: Dict[CCursor, Requirement] = dict.fromkeys([])
+
+    @staticmethod
+    def _get_file_location(cursor: clang.cindex.Cursor) -> Optional[str]:
         """Safely get the absolute path of a cursor's file location."""
         try:
             return (os.path.abspath(cursor.location.file.name) 
@@ -1104,51 +1116,78 @@ class Namespace:
         except (AttributeError, TypeError):
             return None
 
-    def _fill_declarations(self, parent: clang.cindex.Cursor, cursor: clang.cindex.Cursor, depth: int,
-                         processed_nodes: Optional[Set[int]], import_parent: clang.cindex.Cursor) -> None:
+    @staticmethod
+    def _forward_mode(spec: CCursor) -> RequirementMode:
+        if spec.cursor.kind in TYPEDEF_KINDS:
+            return RequirementMode.FORWARD_TYPEDEF
+        return RequirementMode.FORWARD_OPAQUE
+
+    def _require(self, spec: CCursor, mode: RequirementMode, label: str,
+                 parent: Optional[clang.cindex.Cursor] = None) -> Requirement:
+        req = Requirement(spec, mode, label, parent)
+        self.requirements.append(req)
+        return req
+
+    def collect(self, parent: Optional[clang.cindex.Cursor], cursor: clang.cindex.Cursor, depth: int,
+                import_parent: Optional[clang.cindex.Cursor]) -> None:
+        """
+        Depth-first walk from `cursor`.  Children are pushed reversed and
+        `seen` is checked at pop time, which equals the recursive call-time
+        check: child k's whole subtree, including its Finish items, is popped
+        before child k+1.
+        """
+        stack: List[Any] = [Visit(cursor, parent, import_parent, depth)]
+        while stack:
+            item = stack.pop()
+            if type(item) is Finish:
+                self._finish(item)
+            else:
+                self._visit(item, stack)
+
+    def _visit(self, item: Visit, stack: list) -> None:
+        cursor, parent, import_parent, depth = item
         debug = False
 
         # Guard against cycles
-        node_addr = hash(cursor)
-        if node_addr in processed_nodes:
+        if hash(cursor) in self.seen:
             if debug:
-                print(f"{'  ' * depth}Skipping already processed node: {cursor.spelling} ({node_addr})")
+                print(f"{'  ' * depth}Skipping already processed node: {cursor.spelling} ({hash(cursor)})")
             return
-        processed_nodes.add(node_addr)
+        self.seen.add(hash(cursor))
 
         cursor_file = self._get_file_location(cursor)
         parent_file = self._get_file_location(parent)
         import_parent_file = self._get_file_location(import_parent)
 
         if debug:
-            print(f"{'  ' * depth}Processing({len(processed_nodes)}): {cursor.spelling}({hash(cursor)}) [cursor={cursor.kind},parent={parent.kind if parent else None},iparent={import_parent.kind if import_parent else None}] is_def={cursor.is_definition()} cur_file={cursor.location}")
+            print(f"{'  ' * depth}Processing({len(self.seen)}): {cursor.spelling}({hash(cursor)}) [cursor={cursor.kind},parent={parent.kind if parent else None},iparent={import_parent.kind if import_parent else None}] is_def={cursor.is_definition()} cur_file={cursor.location}")
 
         if import_parent and import_parent_file not in self.valid_headers and parent.kind in ANON_KINDS:
             if debug:
                 print(f"{'  ' * depth}Skip 1")
             return
 
+        # Pre-order: a record named only through its typedef.
         if parent and parent.kind == clang.cindex.CursorKind.TYPEDEF_DECL and cursor.kind in ANON_KINDS:
             if cursor_file in self.valid_headers:
                 if debug:
                     print(f"{'  ' * depth}Skip 2")
+                self._require(specialize(cursor), RequirementMode.DROP, 'Skip 2')
                 return
 
             spec = specialize(cursor)
             if spec not in self.project_imports:
-                spec.force_forward = True
                 if debug:
                     print(f"{'  ' * depth}+Forward_Decl 0 ({spec.name}, {hash(spec)})")
-                self.forward_declarations[spec] = None
-            elif debug:
-                print(f"{'  ' * depth}Skip 3")
+                self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 0')
+            else:
+                if debug:
+                    print(f"{'  ' * depth}Skip 3")
+                self._require(spec, RequirementMode.DROP, 'Skip 3')
             return
 
-        # if parent and cursor_file not in self.valid_headers and parent.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
-        #     self.forward_declarations[specialize(parent)] = None
-        #     return
-
         has_childrens = False
+        children = []
         for child in cursor.get_children():
             has_childrens = True
             if child.kind in [clang.cindex.CursorKind.COMPOUND_STMT, clang.cindex.CursorKind.PAREN_EXPR]:
@@ -1156,246 +1195,152 @@ class Namespace:
 
             # Get child's file location
             child_file = self._get_file_location(child)
-            
+
             # === CASE 1: Child is from main header ===
             if child_file == self.main_header:
                 if debug:
                     print(f"{'  ' * depth}Main header child: {child.spelling} [{child.kind}] {child_file}")
-                self._fill_declarations(parent=cursor, cursor=child, import_parent=cursor, depth=depth + 1, processed_nodes=processed_nodes)
-                if debug:
-                    print(f"{'  ' * depth}<<<")
+                children.append(Visit(child, cursor, cursor, depth + 1))
                 continue
 
             if child_file in self.valid_headers:
                 if debug:
                     print(f"{'  ' * depth}Valid header child: {child.spelling} [{child.kind}] {child_file}")
-                #     self.project_imports[spec] = cursor
-                # else:
-                #     self.forward_declarations[spec] = None
                 continue
 
-            self._fill_declarations(parent=cursor, cursor=child, import_parent=cursor, depth=depth + 1, processed_nodes=processed_nodes)
+            children.append(Visit(child, cursor, cursor, depth + 1))
 
-        if not has_childrens:
-            if debug:
-                print(f"{'  ' * depth}No childrens")
-            cursor_file = self._get_file_location(cursor)
-            if (cursor.kind in TYPE_REFS or
-                    (parent and parent.kind in TYPEDEF_KINDS and
-                        cursor.kind in STRUCTURED_DATA_KINDS and
-                        cursor.spelling)):
-                decl = cursor.get_definition()
-
-                if decl is None:
-                    if debug:
-                        print(f"{'  ' * depth}No declaration: {cursor.spelling} [{cursor.kind}, ref={cursor.referenced.kind}, parent={parent.kind}] {cursor_file}")
-                    if cursor.kind in TYPE_REFS + ANON_KINDS:
-                        ref_spec = specialize(cursor.referenced)
-                        self._fill_declarations(parent=cursor, cursor=cursor.referenced, import_parent=import_parent, depth=depth+1, processed_nodes=processed_nodes)
-                        # if import_parent_file not in self.valid_headers:
-                        #     if debug:
-                        #         print(f"{'  ' * depth}+Imported 1 ({ref_spec.name}, {hash(ref_spec)})")
-                        #     self.project_imports[ref_spec] = import_parent
-                        # else:
-                        #     if debug:
-                        #         print(f"{'  ' * depth}+Forward_Decl 1 ({ref_spec.name}, {hash(ref_spec)})")
-                        #     ref_spec.force_forward = True
-                        #     self.forward_declarations[ref_spec] = None
-                    if debug:
-                        print(f"{'  ' * depth}<<< 1 cur={cursor.spelling}")
-                    return
-
-                if decl in self.children:
-                    if debug:
-                        print(f"{'  ' * depth}<<< 1.5")
-                    return
-
-                decl_file = self._get_file_location(decl)
-
-                spec = specialize(decl)
-                spec_file = self._get_file_location(spec)
-
-                utt = decl.underlying_typedef_type
-                utt_decl = utt.get_declaration()
-                utt_file = self._get_file_location(utt_decl)
-                # utt = utils.get_underlying_type(utt)[0]
-
-                if debug:
-                    print(f"{'  ' * depth}Type ref: {spec.name}({hash(decl)},utt={utt.kind}) [decl={spec.cursor.kind},utt_decl={utt.kind}] decl={decl_file} spec={spec_file}")
-
-                if spec in self.project_imports or spec in self.forward_declarations:
-                    print(f"{'  ' * depth}Skip in_imports={spec in self.project_imports} in_fwd={spec in self.forward_declarations} no_decl={utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND}")
-                    return
-                if utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND:
-                    if STD_IMPORTS.get(spec.address) or (decl_file in self.valid_headers and decl_file != self.main_header and decl.kind in ANON_KINDS):
-                        if debug:
-                            print(f"{'  ' * depth}+Import 1.5 ({spec.name}, {hash(spec)})")
-                        if STD_IMPORTS.get(spec.address):
-                            self.project_imports[spec] = import_parent
-                        else:
-                            spec.force_forward = True
-                            self.forward_declarations[spec] = None
-                    elif not STD_IMPORTS.get(spec.address):
-                        spec.force_forward = True
-                        if debug:
-                            print(f"{'  ' * depth}+Forward_Decl 1.5 ({spec.name}, {hash(spec)})")
-                        self.forward_declarations[spec] = None
-                    if debug:
-                        print(f"{'  ' * depth}<<< 2 spec={spec.name} utt={utt_decl.spelling}")
-                    return
-
-                utt_spec = specialize(utt_decl)
-
-                self._fill_declarations(parent=decl, cursor=utt_decl, import_parent=cursor, depth=depth+1, processed_nodes=processed_nodes)
-                if debug:
-                    print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
-                if STD_IMPORTS.get(spec.address) or (utt_file in self.valid_headers and utt_file != self.main_header):
-                    if debug:
-                        print(f"{'  ' * depth}+Imported 2 ({spec.name}, {hash(spec)}, utt_cur={hash(utt_spec.cursor)})")
-                    if STD_IMPORTS.get(spec.address):
-                        self.project_imports[spec] = cursor
-                    else:
-                        utt_spec.force_forward = True
-                        self.forward_declarations[utt_spec] = None
-                    # if hash(spec) != hash(utt_spec):
-                    #     if debug:
-                    #         print(f"{'  ' * depth}+Forward_Decl 2.1 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
-                    #     self.forward_declarations[utt_spec] = None
-                elif decl_file not in self.valid_headers:
-                    spec.force_forward = True
-                    utt_spec.force_forward = True
-                    if hash(spec) != hash(utt_spec) and utt_spec.cursor.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
-                        if debug:
-                            print(f"{'  ' * depth}+Forward_Decl 2.2 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
-                        self.forward_declarations[utt_spec] = None
-                    if debug:
-                        print(f"{'  ' * depth}+Forward_Decl 2 ({spec.name} [{spec.cursor.kind}] {hash(spec)})")
-                    self.forward_declarations[spec] = None
-            else:
-                if debug:
-                    print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
-                spec = specialize(cursor)
-                if STD_IMPORTS.get(spec.address) or (cursor_file in self.valid_headers and cursor_file != self.main_header):
-                    if debug:
-                        print(f"{'  ' * depth}+Imported 3 ({spec.name}, {hash(spec)})")
-                    if STD_IMPORTS.get(spec.address):
-                        self.project_imports[spec] = parent
-                    else:
-                        spec.force_forward = True
-                        self.forward_declarations[spec] = None
-                elif cursor.kind in ANON_KINDS and cursor_file in self.valid_headers:
-                    spec.force_forward = True
-                    if debug:
-                        print(f"{'  ' * depth}+Forward_Decl 3 ({spec.name}, {hash(spec)})")
-                    self.forward_declarations[spec] = None
-
-        elif cursor.kind in ANON_KINDS:
-            cursor_file = self._get_file_location(cursor)
-            if debug:
-                print(f"{'  ' * depth}Structured data {cursor.kind} {cursor_file}")
-            if cursor_file == self.main_header:
-                return
-
-            spec = specialize(cursor)
-            spec.force_forward = True
-            if debug:
-                print(f"{'  ' * depth}Others({len(processed_nodes)}): {cursor.spelling}({hash(cursor)}) [{cursor.kind}] {cursor.location}")
-                print(f"{'  ' * depth}+Forward_Decl 4 ({spec.name})")
-            self.forward_declarations[spec] = None
-            if debug:
-                print(f"{'  ' * depth}<<< 4")
-
-
-
-
-    def _fill_declarations2(self, cursor: clang.cindex.Cursor):
-        stack = [(0, cursor)]
-        debug = True
+        if has_childrens:
+            if cursor.kind in ANON_KINDS:
+                # Post-children: runs after the whole pushed subtree.
+                stack.append(Finish('Forward_Decl 4', cursor, parent, import_parent, None, None, depth))
+            stack.extend(reversed(children))
+            return
 
         if debug:
-            print("##################")
-        while len(stack):
-            depth, current = stack.pop()
+            print(f"{'  ' * depth}No childrens")
+        if not (cursor.kind in TYPE_REFS or
+                (parent and parent.kind in TYPEDEF_KINDS and
+                    cursor.kind in STRUCTURED_DATA_KINDS and
+                    cursor.spelling)):
+            self._leaf(cursor, parent, cursor_file, depth)
+            return
 
-            print(f"% {" "*depth}---")
-            for child in current.get_children():
-                if child.kind not in (clang.cindex.CursorKind.COMPOUND_STMT, clang.cindex.CursorKind.PAREN_EXPR):
-                    if depth == 0 or self.main_header == str(child.location.file):
-                        print(f">1 {" "*depth}{current.spelling}({self.main_header == str(child.location.file)}): {child.is_anonymous()} {child.spelling} {child.kind} {str(child.location.file)}")
-                        stack.append((depth if self.main_header == str(child.location.file) else depth+1, child))
+        decl = cursor.get_definition()
 
+        if decl is None:
+            if debug:
+                print(f"{'  ' * depth}No declaration: {cursor.spelling} [{cursor.kind}, ref={cursor.referenced.kind}, parent={parent.kind}] {cursor_file}")
+            if cursor.kind in TYPE_REFS + ANON_KINDS:
+                stack.append(Visit(cursor.referenced, cursor, import_parent, depth + 1))
+            if debug:
+                print(f"{'  ' * depth}<<< 1 cur={cursor.spelling}")
+            return
+
+        if decl in self.children:
+            if debug:
+                print(f"{'  ' * depth}<<< 1.5")
+            return
+
+        decl_file = self._get_file_location(decl)
+
+        spec = specialize(decl)
+        spec_file = self._get_file_location(spec)
+
+        utt = decl.underlying_typedef_type
+        utt_decl = utt.get_declaration()
+
+        if debug:
+            print(f"{'  ' * depth}Type ref: {spec.name}({hash(decl)},utt={utt.kind}) [decl={spec.cursor.kind},utt_decl={utt.kind}] decl={decl_file} spec={spec_file}")
+
+        if spec in self.project_imports or spec in self.forward_declarations:
+            print(f"{'  ' * depth}Skip in_imports={spec in self.project_imports} in_fwd={spec in self.forward_declarations} no_decl={utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND}")
+            self._require(spec, RequirementMode.DROP, 'Skip in_imports')
+            return
+        if utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND:
+            if STD_IMPORTS.get(spec.address) or (decl_file in self.valid_headers and decl_file != self.main_header and decl.kind in ANON_KINDS):
                 if debug:
-                    print(f"+ {" "*depth}{current.spelling}({depth},{self.main_header == str(child.location.file)}): {child.is_anonymous()} {child.spelling} {child.kind} {str(child.location.file)}")
+                    print(f"{'  ' * depth}+Import 1.5 ({spec.name}, {hash(spec)})")
+                if STD_IMPORTS.get(spec.address):
+                    self.project_imports[spec] = self._require(spec, RequirementMode.STD_IMPORT, 'Import 1.5', import_parent)
+                else:
+                    self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Import 1.5')
+            elif not STD_IMPORTS.get(spec.address):
+                if debug:
+                    print(f"{'  ' * depth}+Forward_Decl 1.5 ({spec.name}, {hash(spec)})")
+                self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 1.5')
+            if debug:
+                print(f"{'  ' * depth}<<< 2 spec={spec.name} utt={utt_decl.spelling}")
+            return
 
-                if (child.kind in TYPE_REFS or
-                        (current.kind == clang.cindex.CursorKind.TYPEDEF_DECL and
-                         child.kind in STRUCTURED_DATA_KINDS and
-                         child.spelling)):
-                    decl = child.get_definition()
+        # Post-order: the decision for `decl` follows its underlying type's walk.
+        stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
+        stack.append(Visit(utt_decl, decl, cursor, depth + 1))
 
-                    if decl is None:
-                        if debug:
-                            print(f"  {" "*depth}== {current.spelling}: {child.spelling} {child.kind} {child.location} {child.referenced.location.file}")
-                        if child.kind in TYPE_REFS:
-                            self.forward_declarations[specialize(child.referenced)] = None
-                        continue
+    def _leaf(self, cursor: clang.cindex.Cursor, parent: Optional[clang.cindex.Cursor],
+              cursor_file: Optional[str], depth: int) -> None:
+        """A childless cursor that is not a type reference."""
+        debug = False
+        if debug:
+            print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
+        spec = specialize(cursor)
+        if STD_IMPORTS.get(spec.address) or (cursor_file in self.valid_headers and cursor_file != self.main_header):
+            if debug:
+                print(f"{'  ' * depth}+Imported 3 ({spec.name}, {hash(spec)})")
+            if STD_IMPORTS.get(spec.address):
+                self.project_imports[spec] = self._require(spec, RequirementMode.STD_IMPORT, 'Imported 3', parent)
+            else:
+                self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Imported 3')
+        elif cursor.kind in ANON_KINDS and cursor_file in self.valid_headers:
+            if debug:
+                print(f"{'  ' * depth}+Forward_Decl 3 ({spec.name}, {hash(spec)})")
+            self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 3')
 
-                    if decl in self.children:
-                        continue
+    def _finish(self, item: Finish) -> None:
+        debug = False
+        depth = item.depth
+        if item.label == 'Forward_Decl 4':
+            self._finish_record(item)
+            return
 
-                    spec = specialize(decl)
-                    if debug:
-                        print(f"  {" "*depth}# {spec.name} {spec.cursor.kind} {spec.location}")
+        cursor, decl, utt_decl = item.cursor, item.decl, item.utt_decl
+        decl_file = self._get_file_location(decl)
+        spec = specialize(decl)
+        utt_file = self._get_file_location(utt_decl)
+        utt_spec = specialize(utt_decl)
+        if debug:
+            print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
+        if STD_IMPORTS.get(spec.address) or (utt_file in self.valid_headers and utt_file != self.main_header):
+            if debug:
+                print(f"{'  ' * depth}+Imported 2 ({spec.name}, {hash(spec)}, utt_cur={hash(utt_spec.cursor)})")
+            if STD_IMPORTS.get(spec.address):
+                self.project_imports[spec] = self._require(spec, RequirementMode.STD_IMPORT, 'Imported 2', cursor)
+            else:
+                self.forward_declarations[utt_spec] = self._require(utt_spec, self._forward_mode(utt_spec), 'Imported 2')
+        elif decl_file not in self.valid_headers:
+            if hash(spec) != hash(utt_spec) and utt_spec.cursor.kind == clang.cindex.CursorKind.TYPEDEF_DECL:
+                if debug:
+                    print(f"{'  ' * depth}+Forward_Decl 2.2 ({utt_spec.name} [{utt_spec.cursor.kind}] {hash(utt_spec)})")
+                self.forward_declarations[utt_spec] = self._require(utt_spec, self._forward_mode(utt_spec), 'Forward_Decl 2.2')
+            if debug:
+                print(f"{'  ' * depth}+Forward_Decl 2 ({spec.name} [{spec.cursor.kind}] {hash(spec)})")
+            self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 2')
 
-                    # Check to avoid parsing the same type multiple times.
-                    # Greatly reduces the time required
-                    if spec in self.project_imports or spec in self.forward_declarations:
-                        continue
+    def _finish_record(self, item: Finish) -> None:
+        """Post-children: a record with members, declared outside the main header."""
+        debug = False
+        depth = item.depth
+        cursor = item.cursor
+        cursor_file = self._get_file_location(cursor)
+        if debug:
+            print(f"{'  ' * depth}Structured data {cursor.kind} {cursor_file}")
+        if cursor_file == self.main_header:
+            return
 
-                    utt = decl.underlying_typedef_type
-                    utt = utils.get_underlying_type(utt)[0]
-
-                    if child in self.children or spec in self.children:
-                        continue
-
-                    if not self._child_filter(decl):
-                        continue
-
-                    if decl.location.file and os.path.abspath(decl.location.file.name) in self.valid_headers or STD_IMPORTS.get(spec.address):
-                        if os.path.abspath(decl.location.file.name) == self.main_header:
-                            print(f"  {" "*depth}@@@ {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
-                        associated = spec._base_assoc_types(decl)
-                        has_associcated_children = False
-                        has_anon_kinds = False
-                        for a in associated:
-                            if a.cursor in self.children:
-                                has_associcated_children = True
-                            if a.cursor.kind in ANON_KINDS:
-                                has_anon_kinds = True
-                        # Skip associated type that is defined in the current header
-                        if has_associcated_children:
-                            continue
-                        if has_anon_kinds or STD_IMPORTS.get(spec.address):
-                            if debug:
-                                print(f"  {" "*depth}I: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name)}")
-                            self.project_imports[spec] = current
-                        else:
-                            if debug:
-                                print(f"  {" "*depth}F1: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
-                            # stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
-                            self.forward_declarations[spec] = None
-                    else:
-                        if utt.kind in ANON_KINDS or utt.kind in (clang.cindex.TypeKind.FUNCTIONPROTO, clang.cindex.TypeKind.ELABORATED):
-                            if depth == 0 or self.main_header == str(decl.location.file):
-                                print(f">2 {" "*depth}{decl.spelling}({self.main_header == str(decl.location.file)}): {decl.is_anonymous()} {decl.spelling}")
-                                stack.append((depth if self.main_header == str(decl.location.file) else depth+1, decl))
-                        if debug:
-                            print(f"  {" "*depth}F2: {decl.spelling} {decl.kind} {os.path.abspath(decl.location.file.name if decl.location.file else "/")}")
-                        self.forward_declarations[spec] = None
-                elif child.kind in ANON_KINDS and child.spelling and str(child.location.file) != self.main_header:
-                    spec = specialize(child)
-                    if spec.anonymous:
-                        continue
-                    if debug:
-                        print(f"F3: {child.spelling} {child.kind} {os.path.abspath(child.location.file.name if child.location.file else "/")}")
-                    self.forward_declarations[spec] = None
+        spec = specialize(cursor)
+        if debug:
+            print(f"{'  ' * depth}Others({len(self.seen)}): {cursor.spelling}({hash(cursor)}) [{cursor.kind}] {cursor.location}")
+            print(f"{'  ' * depth}+Forward_Decl 4 ({spec.name})")
+        self.forward_declarations[spec] = self._require(spec, self._forward_mode(spec), 'Forward_Decl 4')
+        if debug:
+            print(f"{'  ' * depth}<<< 4")
