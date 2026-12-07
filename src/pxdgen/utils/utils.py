@@ -43,32 +43,47 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
                 d1[key] = ns_list
             ns_list += d2[key]
 
-    ret = dict()
-    namespaces = list()
-    curr_name = kwargs.get("curr_name", '')
+    def _enter(cursor, curr_name):
+        # Add all namespaces under the current cursor
+        namespaces = list()
+        for child in cursor.get_children():
+            if child.location.file is None:
+                continue
+            add_cond = all((
+                child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child),
+                recursive or os.path.abspath(child.location.file.name) in valid_headers
+            ))
+            if child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child):
+                print(f"Namespace: {child.spelling}")
+            if add_cond:
+                namespaces.append(child)
+        # [cursor, curr_name, own result, namespaces to visit, next index]
+        return [cursor, curr_name, dict(), namespaces, 0]
 
-    # Add all namespaces under the current cursor
-    for child in cursor.get_children():
-        if child.location.file is None:
+    # Depth-first walk with one frame per level. A frame keeps its own
+    # result; it is merged into the parent's result when the level
+    # completes, which is where the recursive call used to return.
+    stack = [_enter(cursor, kwargs.get("curr_name", ''))]
+    while True:
+        frame = stack[-1]
+        curr_name, namespaces, index = frame[1], frame[3], frame[4]
+
+        # Process the namespaces added above, in order
+        if index < len(namespaces):
+            namespace = namespaces[index]
+            frame[4] = index + 1
+            stack.append(_enter(namespace, curr_name + "::" + namespace.spelling))
             continue
-        add_cond = all((
-            child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child),
-            recursive or os.path.abspath(child.location.file.name) in valid_headers
-        ))
-        if child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child):
-            print(f"Namespace: {child.spelling}")
-        if add_cond:
-            namespaces.append(child)
 
-    # Recursively process the namespaces added above
-    for namespace in namespaces:
-        _update(ret, find_namespaces(namespace, valid_headers, recursive, curr_name=curr_name + "::" + namespace.spelling))
+        ret = frame[2]
+        # Add self, if needed
+        if frame[0].kind in SPACE_KINDS:
+            _update(ret, {curr_name.strip("::"): [frame[0]]})
 
-    # Add self, if needed
-    if cursor.kind in SPACE_KINDS:
-        _update(ret, {curr_name.strip("::"): [cursor]})
-
-    return ret
+        stack.pop()
+        if not stack:
+            return ret
+        _update(stack[-1][2], ret)
 
 
 def containing_space(cursor: clang.cindex.Cursor, pred: Callable) -> str:
@@ -633,37 +648,42 @@ def get_underlying_type(ctype: clang.cindex.Type) -> Tuple[clang.cindex.Type, st
 
     @return: clang.cindex.Type, token tuple
     """
-    if ctype.kind == clang.cindex.TypeKind.POINTER:
-        ndim, t = walk_pointer(ctype)
-        t, tok = get_underlying_type(t)
-        return t, tok + ('*' * ndim)
-    elif ctype.kind == clang.cindex.TypeKind.LVALUEREFERENCE:
-        t, tok = get_underlying_type(ctype.get_pointee())
-        return t, tok + '&'
-    elif ctype.kind == clang.cindex.TypeKind.RVALUEREFERENCE:
-        t, tok = get_underlying_type(ctype.get_pointee())
-        return t, tok + "&&"
-    elif ctype.kind in (clang.cindex.TypeKind.INCOMPLETEARRAY, clang.cindex.TypeKind.VARIABLEARRAY):
-        t, tok = get_underlying_type(ctype.get_array_element_type())
-        return t, tok + "[]"
-    elif ctype.kind == clang.cindex.TypeKind.CONSTANTARRAY:
-        parts = list()
+    # Each wrapper's token follows the tokens of everything it wraps, so
+    # collect them outermost first and join them innermost first.
+    suffixes = list()
 
-        while ctype.kind == clang.cindex.TypeKind.CONSTANTARRAY:
-            parts.append(ctype.get_array_size())
+    while True:
+        if ctype.kind == clang.cindex.TypeKind.POINTER:
+            ndim, ctype = walk_pointer(ctype)
+            suffixes.append('*' * ndim)
+        elif ctype.kind == clang.cindex.TypeKind.LVALUEREFERENCE:
+            ctype = ctype.get_pointee()
+            suffixes.append('&')
+        elif ctype.kind == clang.cindex.TypeKind.RVALUEREFERENCE:
+            ctype = ctype.get_pointee()
+            suffixes.append("&&")
+        elif ctype.kind in (clang.cindex.TypeKind.INCOMPLETEARRAY, clang.cindex.TypeKind.VARIABLEARRAY):
             ctype = ctype.get_array_element_type()
+            suffixes.append("[]")
+        elif ctype.kind == clang.cindex.TypeKind.CONSTANTARRAY:
+            parts = list()
 
-        parts.reverse()
-        token = ''
+            while ctype.kind == clang.cindex.TypeKind.CONSTANTARRAY:
+                parts.append(ctype.get_array_size())
+                ctype = ctype.get_array_element_type()
 
-        for t in parts:
-            token += f"[{t}]"
+            parts.reverse()
+            token = ''
 
-        ctype, tok = get_underlying_type(ctype)
+            for t in parts:
+                token += f"[{t}]"
 
-        return ctype, tok + token
+            suffixes.append(token)
+        else:
+            break
 
-    return ctype, ''
+    suffixes.reverse()
+    return ctype, ''.join(suffixes)
 
 
 def strip_type_ids(cursor: clang.cindex.Cursor) -> str:
