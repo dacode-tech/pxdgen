@@ -224,6 +224,25 @@ class ClassifyFixtures(unittest.TestCase):
         lines = [line.strip() for line in loud.stdout.getvalue().splitlines()]
         self.assertEqual(lines.count("Skip in_imports=False in_fwd=True no_decl=True"), 1)
 
+    def test_seen_keyed_by_cursor(self):
+        # R6: two TYPE_REF sites naming one record share clang_hashCursor but
+        # are unequal under clang_equalCursors.  The Cursor-keyed `seen` visits
+        # both: the first requires Ext, the second finds it forwarded and drops.
+        # An int (hash) key would skip the second site.
+        got = Collected("seen_type_ref")
+        refs = [c for c in got.tu.cursor.walk_preorder()
+                if c.kind == K.TYPE_REF and c.spelling == "struct Ext"]
+        self.assertEqual(len(refs), 2)
+        self.assertEqual(hash(refs[0]), hash(refs[1]))
+        self.assertNotEqual(refs[0], refs[1])
+        self.assertEqual(len({refs[0], refs[1]}), 2)
+        self.assertEqual([(r[0], r[1], r[2], r[3]) for r in got.requirements],
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Ext"),
+                          (M.DROP, "Skip in_imports", K.STRUCT_DECL, "Ext")])
+        self.assertTrue(all(r in got.space.collector.seen for r in refs))
+        # The output index is unchanged: Ext once.
+        self.assertEqual([t.name for t in got.space.forward_declarations], ["Ext"])
+
 
 class ClassifyPure(unittest.TestCase):
     """The seam alone: plain facts in, (mode, label) out, nothing parsed."""

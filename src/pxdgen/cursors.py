@@ -1206,11 +1206,14 @@ class DeclCollector:
         self.valid_headers = valid_headers
         self.children = children
         self.debug = verbose
-        # Keyed by clang_hashCursor (kind + first data word), as before.  All
-        # reference cursors to one declaration share that hash but differ
-        # under clang_equalCursors, so this also dedupes reference sites; a
-        # Cursor-keyed set re-visits them and changes stdout and the trace.
-        self.seen: Set[int] = set()
+        # Keyed by the Cursor: hash is clang_hashCursor (kind + one data
+        # word), equality is clang_equalCursors.  Reference cursors to one
+        # declaration share the hash but are unequal (each names its own
+        # reference site), so every TYPE_REF site is visited.  A revisit
+        # records another requirement: a duplicate forward insertion when
+        # the first Finish has not landed for the same spec, or a DROP when
+        # the declaration is already in the index.
+        self.seen: Set[clang.cindex.Cursor] = set()
         # Every decision, in order, including DROPs.
         self.requirements: List[Requirement] = []
         # Output indexes, in first-insertion order (the output order).  The
@@ -1269,11 +1272,11 @@ class DeclCollector:
         debug = self.debug
 
         # Guard against cycles
-        if hash(cursor) in self.seen:
+        if cursor in self.seen:
             if debug:
                 print(f"{'  ' * depth}Skipping already processed node: {cursor.spelling} ({hash(cursor)})")
             return
-        self.seen.add(hash(cursor))
+        self.seen.add(cursor)
 
         cursor_file = self._get_file_location(cursor)
         parent_file = self._get_file_location(parent)
