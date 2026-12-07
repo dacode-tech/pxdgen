@@ -1356,7 +1356,11 @@ class DeclCollector:
         spec_file = self._get_file_location(spec)
 
         utt = decl.underlying_typedef_type
+        # libclang >= 22 returns the declaration the typedef names, which for
+        # `typedef struct S S; struct S {...}` is the forward one (21 returned
+        # the definition); resolve it, keeping NO_DECL_FOUND (no definition).
         utt_decl = utt.get_declaration()
+        utt_decl = utt_decl.get_definition() or utt_decl
 
         if debug:
             print(f"{'  ' * depth}Type ref: {spec.name}({hash(decl)},utt={utt.kind}) [decl={spec.cursor.kind},utt_decl={utt.kind}] decl={decl_file} spec={spec_file}")
@@ -1370,7 +1374,11 @@ class DeclCollector:
         if decision is None:
             # Post-order: the decision for `decl` follows its underlying type's walk.
             stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
-            stack.append(Visit(utt_decl, decl, cursor, depth + 1))
+            # A definition among the namespace's children is walked as a
+            # root; visiting it here would only mark it seen and skip its
+            # members.
+            if utt_decl not in self.children:
+                stack.append(Visit(utt_decl, decl, cursor, depth + 1))
             return
 
         if decision.mode is RequirementMode.DROP:

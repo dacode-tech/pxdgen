@@ -88,6 +88,24 @@ class ClassifyFixtures(unittest.TestCase):
         got = Collected("fd0_fd2")
         self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "Obj")
 
+    def test_underlying_resolves_to_definition(self):
+        # F1: `typedef struct Obj Obj;` precedes the definition.  libclang >= 22
+        # names the forward declaration as the underlying type's declaration;
+        # the collector must record the definition, not the opaque forward.
+        got = Collected("fd0_fd2")
+        recs = [r for r in got.space.collector.requirements if r.label == "Forward_Decl 0"]
+        self.assertEqual(len(recs), 1)
+        self.assertTrue(recs[0].decl.cursor.is_definition())
+        self.assertEqual(recs[0].decl.cursor.location.line, 3)
+
+    def test_underlying_definition_in_main_header(self):
+        # F1, qom/object.h shape: the definition is a namespace child.  No
+        # opaque forward shadows it, and its members are still walked.
+        got = Collected("f1_child")
+        self.assertNotIn("Forward_Decl 0", [r[1] for r in got.requirements])
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Obj")
+        self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Dep")
+
     def test_forward_decl_1_5(self):
         got = Collected("fd15")
         self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Ext")
