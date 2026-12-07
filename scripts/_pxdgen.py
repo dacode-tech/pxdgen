@@ -295,7 +295,8 @@ class PxdGen:
                 bool(self.opts.whitelist),
                 file,
                 valid_headers,
-                search_paths
+                search_paths,
+                verbose=self.opts.verbose
             )
 
             if not pxspace.has_declarations:

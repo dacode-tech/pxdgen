@@ -856,7 +856,8 @@ class Struct(CCursor):
 
 
 class Namespace:
-    def __init__(self, cursors: list, recursive: bool, use_whitelist: bool, main_header: str,  valid_headers: set, search_paths: list, *_):
+    def __init__(self, cursors: list, recursive: bool, use_whitelist: bool, main_header: str,  valid_headers: set, search_paths: list, *_,
+                 verbose: bool = False):
         """
         Represents a Cython namespace declaration, given the following parameters.
 
@@ -866,6 +867,7 @@ class Namespace:
         @param main_header: The header file to accept declarations from.
         @param valid_headers: The set of headers being parsed.
         @param search_paths: Project search paths for resolving imports
+        @param verbose: Print the namespace and collector debug trace to stdout.
         """
         self.cursors = [CCursor(c) for c in cursors]
         self.cpp_name = self.cursors[0].address if cursors[0].kind in SPACE_KINDS else ''
@@ -885,14 +887,14 @@ class Namespace:
                 if os.path.abspath(children.location.file.name) == self.main_header:
                     self.children[children] = None
 
-        debug = False
-        if debug:
+        if verbose:
             print("====================")
             for d in self.children.keys():
                 print(f"C: {d.spelling}({hash(d)}) {d.kind} {d.location}")
             print("====================")
 
-        self.collector = DeclCollector(self.main_header, self.valid_headers, self.children)
+        self.collector = DeclCollector(self.main_header, self.valid_headers, self.children,
+                                       verbose=verbose)
         for child in self.children.keys():
             self._fill_declarations(parent=None, cursor=child, depth=0, import_parent=None)
 
@@ -1189,7 +1191,8 @@ class Finish(NamedTuple):
 
 
 class DeclCollector:
-    def __init__(self, main_header: str, valid_headers: set, children: dict):
+    def __init__(self, main_header: str, valid_headers: set, children: dict,
+                 verbose: bool = False):
         """
         Collects the forward declarations and imports one namespace of one
         (translation unit, main header) needs, with an explicit worklist.
@@ -1197,10 +1200,12 @@ class DeclCollector:
         @param main_header: The header file declarations are accepted from.
         @param valid_headers: The set of headers being parsed.
         @param children: The namespace's top-level children (read only).
+        @param verbose: Print the collector debug trace to stdout.
         """
         self.main_header = main_header
         self.valid_headers = valid_headers
         self.children = children
+        self.debug = verbose
         # Keyed by clang_hashCursor (kind + first data word), as before.  All
         # reference cursors to one declaration share that hash but differ
         # under clang_equalCursors, so this also dedupes reference sites; a
@@ -1230,7 +1235,7 @@ class DeclCollector:
         insert it into the output index for its mode.  `parent` is kept only
         for imports (the cursor the import string is resolved against).
         """
-        debug = False
+        debug = self.debug
         mode, label = decision.mode, decision.label
         if debug:
             mark = '' if mode is RequirementMode.DROP else '+'
@@ -1261,7 +1266,7 @@ class DeclCollector:
 
     def _visit(self, item: Visit, stack: list) -> None:
         cursor, parent, import_parent, depth = item
-        debug = False
+        debug = self.debug
 
         # Guard against cycles
         if hash(cursor) in self.seen:
@@ -1385,8 +1390,7 @@ class DeclCollector:
                 stack.append(Visit(utt_decl, decl, cursor, depth + 1))
             return
 
-        if decision.mode is RequirementMode.DROP:
-            # 'Skip in_imports': this line goes to stdout (F8, kept as is).
+        if debug and decision.mode is RequirementMode.DROP:
             print(f"{'  ' * depth}Skip in_imports={in_imports} in_fwd={in_fwd} no_decl={no_decl}")
         self._record(spec, decision, depth, import_parent)
         if debug and decision.mode is not RequirementMode.DROP:
@@ -1395,7 +1399,7 @@ class DeclCollector:
     def _leaf(self, cursor: clang.cindex.Cursor, parent: Optional[clang.cindex.Cursor],
               cursor_file: Optional[str], depth: int) -> None:
         """A childless cursor that is not a type reference."""
-        debug = False
+        debug = self.debug
         if debug:
             print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
         spec = specialize(cursor)
@@ -1405,7 +1409,7 @@ class DeclCollector:
             self._record(spec, decision, depth, parent)
 
     def _finish(self, item: Finish) -> None:
-        debug = False
+        debug = self.debug
         depth = item.depth
         if item.label == 'Forward_Decl 4':
             self._finish_record(item)
@@ -1426,7 +1430,7 @@ class DeclCollector:
 
     def _finish_record(self, item: Finish) -> None:
         """Post-children: a record with members, declared outside the main header."""
-        debug = False
+        debug = self.debug
         depth = item.depth
         cursor = item.cursor
         cursor_file = self._get_file_location(cursor)

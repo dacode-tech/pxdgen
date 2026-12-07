@@ -35,7 +35,7 @@ K = clang.cindex.CursorKind
 class Collected:
     """The outcome of collecting one fixture's namespace."""
 
-    def __init__(self, case, valid_extra=(), language="c"):
+    def __init__(self, case, valid_extra=(), language="c", verbose=False):
         load_extensions()
         case_dir = os.path.join(CLASSIFY_DIR, case)
         self.main = os.path.join(case_dir, "main.h")
@@ -64,7 +64,8 @@ class Collected:
             for name, fn in saved.items():
                 setattr(cursors, name, spy(fn))
             with redirect_stdout(self.stdout):
-                self.space = Namespace([tu.cursor], False, False, self.main, valid, [])
+                self.space = Namespace([tu.cursor], False, False, self.main, valid, [],
+                                       verbose=verbose)
         finally:
             for name, fn in saved.items():
                 setattr(cursors, name, fn)
@@ -215,8 +216,13 @@ class ClassifyFixtures(unittest.TestCase):
     def test_skip_in_imports(self):
         got = Collected("skip_in_imports")
         self.check(got, M.DROP, "Skip in_imports", K.STRUCT_DECL, "Obj")
-        # The F8 stdout line is kept as is.
-        self.assertIn("Skip in_imports=False in_fwd=True no_decl=True", got.stdout.getvalue())
+        # F8a: a normal run is silent.
+        self.assertEqual(got.stdout.getvalue(), "")
+        # The debug trace, with the line, comes back only when verbose.
+        loud = Collected("skip_in_imports", verbose=True)
+        self.check(loud, M.DROP, "Skip in_imports", K.STRUCT_DECL, "Obj")
+        lines = [line.strip() for line in loud.stdout.getvalue().splitlines()]
+        self.assertEqual(lines.count("Skip in_imports=False in_fwd=True no_decl=True"), 1)
 
 
 class ClassifyPure(unittest.TestCase):
