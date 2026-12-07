@@ -74,6 +74,22 @@ Anything else goes through `--clang-arg`, once per argv token:
   `-pthread` becomes `-p thread`, `-isystem/x` becomes `-i system/x`, and
   `-std=...`, `-O2`, `-m64` or `-isystem X` are rejected.
 
+### Macros (`-f defines`)
+
+`-f defines` parses the macros of the input header. Only an object-like
+macro whose body is a single integer, hex or float literal is emitted, as
+`const long`, `const unsigned long` or `const double` with its value.
+Every other macro (function-like, empty, string or character literal, or
+any other expression) is dropped and reported on stderr, independent of
+`-v`, once per macro in source order:
+
+    [PxdGen].......Dropped macro NAME (REASON) at FILE:LINE
+
+REASON is `function-like`, `empty`, `string` or `non-numeric`. With `-o`
+nothing is written to stdout. A header whose macros are all dropped still
+gets a pxd with an empty `cdef extern` block. Without `-f defines` no
+macro is parsed and nothing is reported.
+
 ### Worker processes
 
 With `-j` above 1, or with `-f safe`, headers are parsed in a process pool.

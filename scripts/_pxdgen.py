@@ -302,6 +302,12 @@ class PxdGen:
             if not pxspace.has_declarations:
                 continue
 
+            # -f defines: macros without a numeric constant form are not
+            # emitted. Report each one on stderr, independent of -v.
+            for macro, reason, mfile, mline in pxspace.dropped_macros:
+                px_log(f"Dropped macro {macro} ({reason}) at {mfile}:{mline}",
+                       source="PxdGen")
+
             imports = list()
             fwd_code = TabWriter()
             body_code = TabWriter()

@@ -424,34 +424,78 @@ class DataType(CCursor):
 
 
 class Macro(CCursor):
+    """
+    A macro definition (-f defines).
+
+    Only object-like macros whose replacement is one integer, hex or
+    float literal are emitted, as a typed constant.  Every other macro
+    (function-like, empty, string, any other expression) has no faithful
+    Cython declaration and is dropped; `drop_reason` names why, and the
+    caller reports it.
+    """
+    DROP_FUNCTION_LIKE = "function-like"
+    DROP_EMPTY = "empty"
+    DROP_STRING = "string"
+    DROP_EXPRESSION = "non-numeric"
+
     def __init__(self, cursor):
         super().__init__(cursor)
+        self._result = None
+
+    def _evaluate(self) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Classify the definition.
+
+        @return: (declaration line, None) for an emitted constant, or
+                 (None, drop reason) for a dropped macro.
+        """
+        if self.cursor.is_macro_function():
+            return None, self.DROP_FUNCTION_LIKE
+
+        tokens = list(self.cursor.get_tokens())
+        name = tokens[0].spelling if tokens else self.cursor.spelling
+        body = tokens[1:]
+        macro_def = ''.join(t.spelling for t in body)
+
+        if not body:
+            return None, self.DROP_EMPTY
+        if re.fullmatch(RE_CPP_INT, macro_def):
+            return f"const long {name} = {macro_def}", None
+        if re.fullmatch(RE_CPP_HEX, macro_def):
+            return f"const unsigned long {name} = {macro_def}", None
+        if re.fullmatch(RE_CPP_FLOAT, macro_def):
+            return f"const double {name} = {macro_def.strip('fF')}", None
+        # A string or character literal anywhere in the body
+        # ("a", L"a", 'a', "a" "b").
+        if any(t.kind == clang.cindex.TokenKind.LITERAL and
+               t.spelling.endswith(('"', "'")) for t in body):
+            return None, self.DROP_STRING
+        return None, self.DROP_EXPRESSION
+
+    @property
+    def _evaluated(self) -> Tuple[Optional[str], Optional[str]]:
+        # Lazy: specialize() also runs in Namespace._child_filter on every
+        # macro of the translation unit, most of which are never emitted.
+        if self._result is None:
+            self._result = self._evaluate()
+        return self._result
+
+    @property
+    def drop_reason(self) -> Optional[str]:
+        """Why this macro is not emitted, or None when it is."""
+        return self._evaluated[1]
 
     def lines(self, **kwargs) -> Generator[str, None, None]:
         """
-        The lines for this macro definition.
+        The lines for this macro definition: one typed constant, or
+        nothing for a dropped macro.
 
         @param kwargs: Optional keyword arguments.
         @return: Generator[str]
         """
-        macro_type = "const int"
-        tokens = [t.spelling for t in self.cursor.get_tokens()]
-        func = self.cursor.is_macro_function()
-        i = 1 if not func else (tokens.index(')') + 1)
-        macro_def = ''.join(tokens[i:])
-        eq = True
-
-        if re.fullmatch(RE_CPP_INT, macro_def):
-            macro_type = "const long"
-        elif re.fullmatch(RE_CPP_HEX, macro_def):
-            macro_type = "const unsigned long"
-        elif re.fullmatch(RE_CPP_FLOAT, macro_def):
-            macro_type = "const double"
-            macro_def = macro_def.strip("fF")
-        else:
-            eq = False
-
-        yield f"{macro_type} {tokens[0]}{'(...)' if func else f' = {macro_def}' if eq else ''}"
+        declaration = self._evaluated[0]
+        if declaration is not None:
+            yield declaration
 
 
 class Function(CCursor):
@@ -927,6 +971,25 @@ class Namespace:
         return len(self.children) > 0
 
     @property
+    def dropped_macros(self) -> List[Tuple[str, str, Optional[str], int]]:
+        """
+        The macros of this namespace that lines() does not emit, in
+        source order.
+
+        @return: (name, drop reason, file, line) for each dropped macro.
+        """
+        result = []
+        for c in self.children.keys():
+            if c.kind != clang.cindex.CursorKind.MACRO_DEFINITION:
+                continue
+            reason = Macro(c).drop_reason
+            if reason:
+                loc = c.location
+                result.append((c.spelling, reason,
+                               loc.file.name if loc.file else None, loc.line))
+        return result
+
+    @property
     def forward_decls(self) -> List[CCursor]:
         """
         Empty declarations needed to resolve types that
@@ -945,7 +1008,11 @@ class Namespace:
         @param system_header: Whether angled brackets should be added to the header name.
         @return: Generator[str]
         """
-        children = [specialize(c) for c in self.children.keys()]
+        # Dropped macros never reach block(): a child that yields no line
+        # would still count as a declaration there, and a block left
+        # without one needs its `pass`.
+        children = [c for c in (specialize(c) for c in self.children.keys())
+                    if not (isinstance(c, Macro) and c.drop_reason)]
         name = self.cursors[0].address if self.cursors[0].cursor.kind in SPACE_KINDS else 'toplevel'
 
         for line in block(
