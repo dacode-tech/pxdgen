@@ -1,0 +1,3 @@
+struct Dep {
+    int d;
+};

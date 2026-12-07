@@ -106,6 +106,38 @@ class ClassifyFixtures(unittest.TestCase):
         self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Obj")
         self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Dep")
 
+    def test_underlying_definition_nested_in_main_header(self):
+        # F1: the definition is nested in a main-header record, so it is not
+        # a namespace child but is still walked through its parent.  The
+        # typedef path must not visit it first (that would mark it seen and
+        # lose its member's requirement).  Typedef header outside, then inside
+        # the parsed headers.
+        for extra in ((), ("other.h",)):
+            with self.subTest(valid_extra=extra):
+                got = Collected("f1_nested", valid_extra=extra)
+                self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Dep")
+                labels = [r[1] for r in got.requirements]
+                self.assertNotIn("Forward_Decl 0", labels)
+                self.assertNotIn("Skip 2", labels)
+        got = Collected("f1_nested")
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Inner")
+
+    def test_underlying_definition_in_valid_header(self):
+        # F1: a definition in a parsed header other than the main one is still
+        # visited (Skip 2) and the typedef is satisfied through it (Imported 2,
+        # for the record).  Before F1 the forward in fwd.h gave Forward_Decl 0
+        # and Forward_Decl 2, which also rendered a `# ctypedef S S` comment.
+        got = Collected("f1_valid_def", valid_extra=["def.h"])
+        self.assertEqual([(r[0], r[1], r[2], r[3]) for r in got.requirements],
+                         [(M.DROP, "Skip 2", K.STRUCT_DECL, "S"),
+                          (M.FORWARD_OPAQUE, "Imported 2", K.STRUCT_DECL, "S")])
+        self.assertTrue(got.space.collector.requirements[1].decl.cursor.is_definition())
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("main.h", False)))
+        self.assertEqual(text, 'cdef extern from "main.h":\n'
+                               '    ctypedef struct S:\n'
+                               '        pass\n'
+                               '    void use(S*)')
+
     def test_forward_decl_1_5(self):
         got = Collected("fd15")
         self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Ext")
