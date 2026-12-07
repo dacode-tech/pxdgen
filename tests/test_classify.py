@@ -243,6 +243,22 @@ class ClassifyFixtures(unittest.TestCase):
         # The output index is unchanged: Ext once.
         self.assertEqual([t.name for t in got.space.forward_declarations], ["Ext"])
 
+    def test_seen_underlying_duplicate(self):
+        # R6: a typedef use makes the Finish record the underlying struct.
+        # A second use of the typedef reaches the same struct through a
+        # different spec; _record must keep the first insertion and record
+        # the repeat as a DROP.
+        got = Collected("seen_type_ref_typedef", valid_extra=["other.h"])
+        reqs = got.requirements
+        self.assertIn((M.DROP, "Skip in_imports", K.STRUCT_DECL, "E"), reqs)
+        self.assertEqual([r for r in reqs if r[0] is not M.DROP],
+                         [(M.FORWARD_OPAQUE, "Imported 2", K.STRUCT_DECL, "E")])
+        # The seam took Imported 2 twice; the DROP is _record's guard.
+        self.assertEqual(got.decisions.count((M.FORWARD_OPAQUE, "Imported 2")), 2)
+        self.assertNotIn((M.DROP, "Skip in_imports"), got.decisions)
+        self.assertEqual([t.name for t in got.space.forward_declarations], ["E"])
+        self.assertEqual(got.stdout.getvalue(), "")
+
 
 class ClassifyPure(unittest.TestCase):
     """The seam alone: plain facts in, (mode, label) out, nothing parsed."""

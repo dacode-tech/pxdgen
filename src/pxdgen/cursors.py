@@ -1209,15 +1209,16 @@ class DeclCollector:
         # Keyed by the Cursor: hash is clang_hashCursor (kind + one data
         # word), equality is clang_equalCursors.  Reference cursors to one
         # declaration share the hash but are unequal (each names its own
-        # reference site), so every TYPE_REF site is visited.  A revisit
-        # records another requirement: a duplicate forward insertion when
-        # the first Finish has not landed for the same spec, or a DROP when
-        # the declaration is already in the index.
+        # reference site), so every TYPE_REF site is visited.  A repeated
+        # forward insertion is recorded as a DROP by _record; the other
+        # revisit paths take their own decision (or none).
         self.seen: Set[clang.cindex.Cursor] = set()
         # Every decision, in order, including DROPs.
         self.requirements: List[Requirement] = []
         # Output indexes, in first-insertion order (the output order).  The
-        # key is the first spec inserted; the value is the latest Requirement.
+        # key is the first spec inserted.  A forward value is the first
+        # Requirement for that key (a repeat becomes a DROP); an import
+        # value is the latest Requirement.
         self.forward_declarations: Dict[CCursor, Requirement] = dict.fromkeys([])
         self.project_imports: Dict[CCursor, Requirement] = dict.fromkeys([])
 
@@ -1240,6 +1241,18 @@ class DeclCollector:
         """
         debug = self.debug
         mode, label = decision.mode, decision.label
+        # Every TYPE_REF site is visited, so a post-order Finish can reach
+        # a declaration whose forward entry already exists with the same
+        # mode.  Keep the first insertion and record the repeat as a DROP;
+        # this also removes duplicate forward insertions that predate R6
+        # (for example a repeated Forward_Decl 2.2 alias for uint64_t).  The
+        # output reads only the key and the mode, so the first Requirement
+        # is as good as the last.  The mode check is defensive: forward_mode
+        # is fixed by the declaration's kind.
+        existing = self.forward_declarations.get(spec)
+        if (mode in FORWARD_MODES and existing is not None
+                and existing.mode is mode):
+            mode, label = RequirementMode.DROP, 'Skip in_imports'
         if debug:
             mark = '' if mode is RequirementMode.DROP else '+'
             print(f"{'  ' * depth}{mark}{label} ({spec.name}, {hash(spec)})")
