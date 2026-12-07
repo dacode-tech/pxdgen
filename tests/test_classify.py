@@ -35,12 +35,12 @@ K = clang.cindex.CursorKind
 class Collected:
     """The outcome of collecting one fixture's namespace."""
 
-    def __init__(self, case, valid_extra=()):
+    def __init__(self, case, valid_extra=(), language="c"):
         load_extensions()
         case_dir = os.path.join(CLASSIFY_DIR, case)
         self.main = os.path.join(case_dir, "main.h")
         valid = {self.main} | {os.path.join(case_dir, h) for h in valid_extra}
-        args = ["-x", "c", "-I", case_dir] + [a for d in EXTRA_INCLUDE for a in ("-I", d)]
+        args = ["-x", language, "-I", case_dir] + [a for d in EXTRA_INCLUDE for a in ("-I", d)]
         tu = clang.cindex.Index.create().parse(self.main, args)
         errors = [d.spelling for d in tu.diagnostics if d.severity >= 3]
         if errors:
@@ -121,6 +121,15 @@ class ClassifyFixtures(unittest.TestCase):
                 self.assertNotIn("Skip 2", labels)
         got = Collected("f1_nested")
         self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Inner")
+
+    def test_underlying_typedef_definition_in_main_header(self):
+        # F1: only record definitions skip the typedef-path visit.  N::T is a
+        # main-header typedef that no root of the C namespace reaches; it is
+        # still visited from U, so the requirement for Dep is kept.
+        got = Collected("f1_cxx_typedef", language="c++")
+        self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 1.5", K.STRUCT_DECL, "Dep")
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2.2", K.TYPEDEF_DECL, "T")
+        self.check(got, M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "U")
 
     def test_underlying_definition_in_valid_header(self):
         # F1: a definition in a parsed header other than the main one is still

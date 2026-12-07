@@ -1374,10 +1374,13 @@ class DeclCollector:
         if decision is None:
             # Post-order: the decision for `decl` follows its underlying type's walk.
             stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
-            # A definition in the main header is walked by the ordinary
-            # traversal, as a root or nested in one; visiting it here would
-            # only mark it seen and drop its members' requirements.
-            if not (utt_decl.is_definition()
+            # A record definition in the main header is walked by the
+            # ordinary traversal, as a root or nested in one; visiting it here
+            # would only mark it seen and drop its members' requirements.  A
+            # typedef is still visited: its children are walked from here and
+            # it may sit where no root reaches it (another C++ namespace).
+            if not (utt_decl.kind in ANON_KINDS
+                    and utt_decl.is_definition()
                     and self._get_file_location(utt_decl) == self.main_header):
                 stack.append(Visit(utt_decl, decl, cursor, depth + 1))
             return
