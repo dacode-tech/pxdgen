@@ -1,5 +1,6 @@
-/* -f defines: numeric literals are emitted, every other macro is dropped
- * and reported; see test_macros. */
+/* -f defines: numeric literals, optionally signed and wrapped in balanced
+ * parentheses, are emitted; every other macro (expressions included) is
+ * dropped and reported as a warning; see test_macros. */
 #ifndef MIXED_H
 #define MIXED_H
 #define M_INT 42
@@ -37,5 +38,31 @@
 #define M_EXP_F 2.5e+2f
 #define M_BAD_SUFFIX_MIX 7lL
 #define M_BAD_FLOAT 123f
+#define M_PAREN_NEG (-5)
+#define M_PAREN2 ((5))
+#define M_PAREN_HEX_NEG (((-0x1F)))
+#define M_PAREN_HEX ((0x1FULL))
+#define M_PAREN_FLOAT (-1.5e3f)
+#define M_PLUS +5
+#define M_PLUS_HEX (+0x10)
+#define M_PAREN_EMPTY ( ( ) )
+#define M_PAREN_UNBAL ((5)
+#define M_PAREN_SPLIT (1) + (2)
+#define M_NOT (~0ULL)
+#define M_OR (1 | 2)
+#define M_SIGN2 -(5)
+#define M_DSIGN (+-5)
+#define M_PAREN_IDENT (M_INT)
+#define M_PAREN_COMMENT ( /* c */ 5 )
+#define M_PAREN_COMMENT_AFTER (5 /* c */)
+#define M_COMMENT_ONLY /* c */
+#define M_PAREN_NONE ()
+#define M_DNEG --5
+#define M_PLUS_PAREN +(5)
+#define M_PAREN_STR ("(")
+#define M_TWO_LITERALS 1 2
+#define M_PAREN_TWO (1 2)
+#define M_SPACED_NEG - 5
+#define M_SPACED_PLUS + 0x10
 int mixed_dummy(void);
 #endif

@@ -427,17 +427,22 @@ class Macro(CCursor):
     """
     A macro definition (-f defines).
 
-    Only object-like macros whose replacement is one unparenthesised,
-    optionally negated decimal/octal or hex integer literal (with any
-    valid u/l/ll suffix) or decimal float literal (a dot and/or an
-    exponent, optional f/l suffix) are emitted, as a typed constant.
-    Every other macro (function-like, empty, string, parenthesised or
-    any other expression) has no faithful Cython declaration and is
-    dropped; `drop_reason` names why, and the caller reports it.
+    Best effort: an object-like macro whose replacement is a numeric
+    literal is emitted as a typed constant.  Any number of balanced
+    parentheses wrapping the whole replacement are stripped first
+    (`(5)`, `((-0x1F))`), then one optional unary `+` or `-` may precede
+    the literal.  The literal is a decimal/octal or hex integer (with
+    any valid u/l/ll suffix) or a decimal float (a dot and/or an
+    exponent, optional f/l suffix).  General constant expressions are
+    not evaluated: every other macro (function-like, empty, string,
+    identifier, other operators, unbalanced parentheses) has no faithful
+    Cython declaration and is dropped; `drop_reason` names why, and the
+    caller reports it as a warning.
 
     Integer type: `long long` with an ll/LL suffix, else `long`;
     unsigned with a u/U suffix, or for an unsuffixed hex literal (the
-    type hex literals always had), unless the literal is negated.
+    type hex literals always had), unless the literal is negated.  The
+    emitted value drops the parentheses and a unary `+`.
     """
     DROP_FUNCTION_LIKE = "function-like"
     DROP_EMPTY = "empty"
@@ -460,29 +465,70 @@ class Macro(CCursor):
 
         tokens = list(self.cursor.get_tokens())
         name = tokens[0].spelling if tokens else self.cursor.spelling
-        body = tokens[1:]
-        macro_def = ''.join(t.spelling for t in body)
+        # libclang yields the comments inside the replacement as COMMENT
+        # tokens; they are not part of the value.
+        body = [t for t in tokens[1:]
+                if t.kind != clang.cindex.TokenKind.COMMENT]
 
         if not body:
             return None, self.DROP_EMPTY
-        for regex, hex_literal in ((RE_CPP_HEX, True), (RE_CPP_INT, False)):
-            m = re.fullmatch(regex, macro_def)
-            if m:
-                suffix = m.group("suffix").lower()
-                negative = macro_def.startswith('-')
-                unsigned = not negative and ('u' in suffix or
+        expr = self._strip_parentheses(body)
+        if not expr:
+            # `()`, `(( ))`: nothing left once the wrapping is removed.
+            return None, self.DROP_EMPTY
+        sign = ''
+        if expr[0].spelling in ('+', '-'):
+            sign = '' if expr[0].spelling == '+' else '-'
+            expr = expr[1:]
+        # Exactly one unary sign and then exactly one literal token:
+        # `+-5`, `--5`, `+(5)` and `1 2` stay expressions.
+        if len(expr) == 1:
+            literal = expr[0].spelling
+            value = sign + literal
+            for regex, hex_literal in ((RE_CPP_HEX, True),
+                                       (RE_CPP_INT, False)):
+                m = re.fullmatch(regex, literal)
+                if m:
+                    suffix = m.group("suffix").lower()
+                    unsigned = not sign and ('u' in suffix or
                                              (hex_literal and not suffix))
-                width = "long long" if "ll" in suffix else "long"
-                ctype = f"unsigned {width}" if unsigned else width
-                return f"const {ctype} {name} = {macro_def}", None
-        if re.fullmatch(RE_CPP_FLOAT, macro_def):
-            return f"const double {name} = {macro_def.rstrip('fFlL')}", None
+                    width = "long long" if "ll" in suffix else "long"
+                    ctype = f"unsigned {width}" if unsigned else width
+                    return f"const {ctype} {name} = {value}", None
+            if re.fullmatch(RE_CPP_FLOAT, literal):
+                return f"const double {name} = {value.rstrip('fFlL')}", None
         # A string or character literal anywhere in the body
         # ("a", L"a", 'a', "a" "b").
         if any(t.kind == clang.cindex.TokenKind.LITERAL and
                t.spelling.endswith(('"', "'")) for t in body):
             return None, self.DROP_STRING
         return None, self.DROP_EXPRESSION
+
+    @staticmethod
+    def _strip_parentheses(tokens: list) -> list:
+        """
+        Remove every pair of balanced parentheses that wraps the whole
+        token list: `((5))` -> `5`, while `(1) + (2)` and an unbalanced
+        `(5` are returned unchanged.
+
+        @param tokens: The replacement tokens of a macro.
+        @return: The tokens inside the outermost non-wrapping level.
+        """
+        while (len(tokens) >= 2 and tokens[0].spelling == '(' and
+               tokens[-1].spelling == ')'):
+            depth = 0
+            for i, t in enumerate(tokens):
+                if t.spelling == '(':
+                    depth += 1
+                elif t.spelling == ')':
+                    depth -= 1
+                    if depth == 0 and i != len(tokens) - 1:
+                        # The first `(` closes before the end: not a wrapper.
+                        return tokens
+            if depth != 0:
+                return tokens
+            tokens = tokens[1:-1]
+        return tokens
 
     @property
     def _evaluated(self) -> Tuple[Optional[str], Optional[str]]:

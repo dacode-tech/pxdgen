@@ -1,9 +1,11 @@
 """
-Tests for -f defines macro emission (the b2 policy): only object-like
-macros whose body is one integer, hex or float literal become typed
-constants; function-like, empty, string and expression macros are
-dropped, and each drop is reported once on stderr, without -v, while a
-run with -o keeps stdout empty.
+Tests for -f defines macro emission (the b2 policy, best effort since
+U74): object-like macros whose body is one integer, hex or float
+literal, optionally with one unary +/- and wrapped in any number of
+balanced parentheses, become typed constants; function-like, empty,
+string and expression macros are dropped, and each drop is reported once
+as a warning on stderr, without -v, while a run with -o keeps stdout
+empty.
 
 Run from anywhere: python tests/test_macros.py (or tests/run_tests.py,
 which also runs these).
@@ -35,6 +37,7 @@ cdef extern from "mixed.h":
     const unsigned long M_HEX = 0x1F
     const double M_FLOAT = 1.5
     const double M_FLOAT_F = 2.25
+    const long M_PAREN = 5
     const long M_L = 5L
     const unsigned long M_UL = 1UL
     const unsigned long M_LU = 2lu
@@ -55,6 +58,17 @@ cdef extern from "mixed.h":
     const double M_DOT_TRAIL = 1.
     const double M_FLOAT_L = 1.5
     const double M_EXP_F = 2.5e+2
+    const long M_PAREN_NEG = -5
+    const long M_PAREN2 = 5
+    const long M_PAREN_HEX_NEG = -0x1F
+    const unsigned long long M_PAREN_HEX = 0x1FULL
+    const double M_PAREN_FLOAT = -1.5e3
+    const long M_PLUS = 5
+    const unsigned long M_PLUS_HEX = 0x10
+    const long M_PAREN_COMMENT = 5
+    const long M_PAREN_COMMENT_AFTER = 5
+    const long M_SPACED_NEG = -5
+    const unsigned long M_SPACED_PLUS = 0x10
     int mixed_dummy()
 
 
@@ -77,21 +91,36 @@ cdef extern from "fnonly.h":
 
 def report(header, entries):
     """The expected stderr report lines, in source order."""
-    return [f"[PxdGen].......Dropped macro {name} ({reason}) at {header}:{line}"
+    return [f"[PxdGen] warning: dropped macro {name} ({reason}) "
+            f"at {header}:{line}"
             for name, reason, line in entries]
 
 
 MIXED_DROPPED = [
-    ("MIXED_H", "empty", 4),
-    ("M_STR", "string", 11),
-    ("M_CHAR", "string", 12),
-    ("M_FN", "function-like", 13),
-    ("M_FN0", "function-like", 14),
-    ("M_EXPR", "non-numeric", 15),
-    ("M_PAREN", "non-numeric", 16),
-    ("M_IDENT", "non-numeric", 17),
-    ("M_BAD_SUFFIX_MIX", "non-numeric", 38),
-    ("M_BAD_FLOAT", "non-numeric", 39),
+    ("MIXED_H", "empty", 5),
+    ("M_STR", "string", 12),
+    ("M_CHAR", "string", 13),
+    ("M_FN", "function-like", 14),
+    ("M_FN0", "function-like", 15),
+    ("M_EXPR", "non-numeric", 16),
+    ("M_IDENT", "non-numeric", 18),
+    ("M_BAD_SUFFIX_MIX", "non-numeric", 39),
+    ("M_BAD_FLOAT", "non-numeric", 40),
+    ("M_PAREN_EMPTY", "empty", 48),
+    ("M_PAREN_UNBAL", "non-numeric", 49),
+    ("M_PAREN_SPLIT", "non-numeric", 50),
+    ("M_NOT", "non-numeric", 51),
+    ("M_OR", "non-numeric", 52),
+    ("M_SIGN2", "non-numeric", 53),
+    ("M_DSIGN", "non-numeric", 54),
+    ("M_PAREN_IDENT", "non-numeric", 55),
+    ("M_COMMENT_ONLY", "empty", 58),
+    ("M_PAREN_NONE", "empty", 59),
+    ("M_DNEG", "non-numeric", 60),
+    ("M_PLUS_PAREN", "non-numeric", 61),
+    ("M_PAREN_STR", "string", 62),
+    ("M_TWO_LITERALS", "non-numeric", 63),
+    ("M_PAREN_TWO", "non-numeric", 64),
 ]
 
 FNONLY_DROPPED = [
@@ -112,7 +141,8 @@ class MacroEmission(unittest.TestCase):
             shutil.rmtree(out)
 
     def dropped_lines(self, stderr):
-        return [line for line in stderr.splitlines() if "Dropped macro" in line]
+        return [line for line in stderr.splitlines()
+                if "dropped macro" in line]
 
     def assert_clean(self, proc):
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -130,6 +160,8 @@ class MacroEmission(unittest.TestCase):
         self.assert_clean(proc)
         self.assertEqual(self.dropped_lines(proc.stderr),
                          report(MIXED, MIXED_DROPPED))
+        # Warning level only: the pre-U74 report spelling is gone.
+        self.assertNotIn("Dropped macro", proc.stderr)
 
     def test_function_like_only(self):
         # registerfields.h shape: no constant survives, the pxd is a valid
@@ -149,7 +181,8 @@ class MacroEmission(unittest.TestCase):
 
     def test_emitted_constants_cythonize(self):
         # Every emitted value form (suffixes, negated hex, exponent, bare
-        # dot) must be accepted by Cython in a cimported pxd.
+        # dot, stripped parentheses and comments, unary +) must be
+        # accepted by Cython in a cimported pxd.
         out = tempfile.mkdtemp(prefix="pxdgen-macros-cy-")
         try:
             proc = run_cli(["-x", "c", "-p", MACRO_DIR, "-o", out, "-j", "1",
@@ -192,7 +225,7 @@ class MacroEmission(unittest.TestCase):
         self.assertEqual(files, {"mixed.pxd": MIXED_DEFINES})
         own = [c for c in calls if c.startswith(("M_", "MIXED_H"))]
         self.assertEqual(len(own), len(set(own)), own)
-        self.assertEqual(len(own), 36)  # every #define in mixed.h
+        self.assertEqual(len(own), 62)  # every #define in mixed.h
 
     def test_without_defines_flag_unchanged(self):
         # No PARSE_DETAILED_PROCESSING_RECORD: no macro cursor, no report.

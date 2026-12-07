@@ -76,9 +76,14 @@ Anything else goes through `--clang-arg`, once per argv token:
 
 ### Macros (`-f defines`)
 
-`-f defines` parses the macros of the input header. Only an object-like
-macro whose whole body is one unparenthesised numeric literal, optionally
-negated, is emitted as a typed constant with its value:
+`-f defines` parses the macros of the input header and emits, at best
+effort, every object-like macro whose body is a numeric literal as a typed
+constant with its value. Any number of balanced parentheses that wrap the
+whole body are stripped first, and the literal may carry one leading unary
+`+` or `-` (`5`, `-7`, `(5)`, `(-5)`, `((5))`, `(((-0x1F)))`, `+5`).
+Comments in the body are ignored (`( /* c */ 5 )`). After the sign
+exactly one literal token must remain. The emitted value has no
+parentheses, no comments and no unary `+`. The literal is:
 
 - a decimal, octal or hex integer with an optional `u`/`U` and
   `l`/`L`/`ll`/`LL` suffix in either order (`42`, `010`, `0x1F`, `5L`,
@@ -89,12 +94,17 @@ negated, is emitted as a typed constant with its value:
   `f`/`F`/`l`/`L` suffix (`1.5`, `1.`, `.5`, `1e3`, `1E-3`, `2.25f`,
   `1.5L`): `const double`, suffix stripped.
 
-Every other macro (function-like, empty, string or character literal, a
-parenthesised literal such as `(5)`, an invalid literal such as `123f`,
-or any other expression) is dropped and reported on stderr, independent
-of `-v`, once per macro in source order:
+General constant expressions are not evaluated. Every other macro is
+dropped: function-like, empty (also a comment-only body, and `()` once
+the parentheses are stripped), a string or character literal, an
+identifier, several literals (`1 2`), any other operator
+(`(M_INT << 2)`, `(~0ULL)`, `(1 | 2)`, `-(5)`, `+(5)`, `+-5`, `--5`),
+unbalanced or non-wrapping parentheses (`((5)`, `(1) + (2)`), or an
+invalid literal such as `123f`. No macro is dropped silently: each one is
+reported as a warning on stderr, independent of `-v`, once per macro in
+source order:
 
-    [PxdGen].......Dropped macro NAME (REASON) at FILE:LINE
+    [PxdGen] warning: dropped macro NAME (REASON) at FILE:LINE
 
 REASON is `function-like`, `empty`, `string` or `non-numeric`. With `-o`
 nothing is written to stdout. A header whose macros are all dropped still

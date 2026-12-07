@@ -326,11 +326,13 @@ class PxdGen:
                 continue
 
             # -f defines: macros without a numeric constant form are not
-            # emitted. Report each one on stderr, independent of -v, only
-            # for a namespace that is written (a skipped file reports none).
+            # emitted. Report each one as a warning on stderr, independent
+            # of -v, only for a namespace that is written (a skipped file
+            # reports none). Plain text, one fixed prefix, so the line is
+            # stable for grep whatever the terminal.
             for macro, reason, mfile, mline in pxspace.dropped_macros:
-                px_log(f"Dropped macro {macro} ({reason}) at {mfile}:{mline}",
-                       source="PxdGen")
+                print(f"[PxdGen] warning: dropped macro {macro} ({reason}) "
+                      f"at {mfile}:{mline}", file=sys.stderr)
 
             # Build lines for the "body" of the .pxd
             for line in pxspace.lines(header_path, FLAG_SYS_HEADER in self.flags):
