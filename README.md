@@ -77,17 +77,29 @@ Anything else goes through `--clang-arg`, once per argv token:
 ### Macros (`-f defines`)
 
 `-f defines` parses the macros of the input header. Only an object-like
-macro whose body is a single integer, hex or float literal is emitted, as
-`const long`, `const unsigned long` or `const double` with its value.
-Every other macro (function-like, empty, string or character literal, or
-any other expression) is dropped and reported on stderr, independent of
-`-v`, once per macro in source order:
+macro whose whole body is one unparenthesised numeric literal, optionally
+negated, is emitted as a typed constant with its value:
+
+- a decimal, octal or hex integer with an optional `u`/`U` and
+  `l`/`L`/`ll`/`LL` suffix in either order (`42`, `010`, `0x1F`, `5L`,
+  `1UL`, `3LL`, `1ULL`, `0xFFUL`): `const long long` with `ll`/`LL`,
+  else `const long`, made `unsigned` by a `u`/`U` suffix or for an
+  unsuffixed hex literal, but never when the literal is negated;
+- a decimal float with a dot and/or an exponent and an optional
+  `f`/`F`/`l`/`L` suffix (`1.5`, `1.`, `.5`, `1e3`, `1E-3`, `2.25f`,
+  `1.5L`): `const double`, suffix stripped.
+
+Every other macro (function-like, empty, string or character literal, a
+parenthesised literal such as `(5)`, an invalid literal such as `123f`,
+or any other expression) is dropped and reported on stderr, independent
+of `-v`, once per macro in source order:
 
     [PxdGen].......Dropped macro NAME (REASON) at FILE:LINE
 
 REASON is `function-like`, `empty`, `string` or `non-numeric`. With `-o`
 nothing is written to stdout. A header whose macros are all dropped still
-gets a pxd with an empty `cdef extern` block. Without `-f defines` no
+gets a pxd with an empty `cdef extern` block. A header that is skipped
+(no module path under `-p`/`-P`) reports nothing. Without `-f defines` no
 macro is parsed and nothing is reported.
 
 ### Worker processes

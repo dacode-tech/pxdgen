@@ -302,12 +302,6 @@ class PxdGen:
             if not pxspace.has_declarations:
                 continue
 
-            # -f defines: macros without a numeric constant form are not
-            # emitted. Report each one on stderr, independent of -v.
-            for macro, reason, mfile, mline in pxspace.dropped_macros:
-                px_log(f"Dropped macro {macro} ({reason}) at {mfile}:{mline}",
-                       source="PxdGen")
-
             imports = list()
             fwd_code = TabWriter()
             body_code = TabWriter()
@@ -330,6 +324,13 @@ class PxdGen:
                 # If we can't find it, skip
                 px_log(f"{SEVERITY[2]}:Could not find module path for {file}", source="PxdGen")
                 continue
+
+            # -f defines: macros without a numeric constant form are not
+            # emitted. Report each one on stderr, independent of -v, only
+            # for a namespace that is written (a skipped file reports none).
+            for macro, reason, mfile, mline in pxspace.dropped_macros:
+                px_log(f"Dropped macro {macro} ({reason}) at {mfile}:{mline}",
+                       source="PxdGen")
 
             # Build lines for the "body" of the .pxd
             for line in pxspace.lines(header_path, FLAG_SYS_HEADER in self.flags):

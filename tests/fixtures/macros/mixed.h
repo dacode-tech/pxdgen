@@ -15,5 +15,27 @@
 #define M_EXPR (M_INT << 2)
 #define M_PAREN (5)
 #define M_IDENT M_INT
+#define M_L 5L
+#define M_UL 1UL
+#define M_LU 2lu
+#define M_LL 3LL
+#define M_ULL 1ULL
+#define M_LLU 4llu
+#define M_HEX_UL 0xFFUL
+#define M_HEX_L 0x10L
+#define M_HEX_ULL 0xFFFFFFFFFFFFFFFFULL
+#define M_HEX_LL 0x7fLL
+#define M_OCT 010
+#define M_NEG_HEX -0x1
+#define M_NEG_HEX_ULL -0x1ULL
+#define M_NEG_U -3u
+#define M_EXP 1e3
+#define M_EXP_NEG 1E-3
+#define M_DOT_LEAD .5
+#define M_DOT_TRAIL 1.
+#define M_FLOAT_L 1.5L
+#define M_EXP_F 2.5e+2f
+#define M_BAD_SUFFIX_MIX 7lL
+#define M_BAD_FLOAT 123f
 int mixed_dummy(void);
 #endif

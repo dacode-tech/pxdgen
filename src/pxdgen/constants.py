@@ -22,9 +22,14 @@ TAB_LENGTH = 4
 TAB = ' ' * TAB_LENGTH
 RE_DECLTYPE = re.compile(r"decltype\(.+\)")
 RE_CPP_INCLUDE = re.compile(r" *#include *[<\"].+\.h(pp)?[>\"] *")
-RE_CPP_INT = re.compile(r"-?\d{1,20}[uU]?")
-RE_CPP_HEX = re.compile(r"-?0[xX][0-9A-Fa-f]+[uU]?")
-RE_CPP_FLOAT = re.compile(r"-?\d+(\.\d+)?[fF]?")
+# Integer suffix: u/U and l/L/ll/LL in either order (C11 6.4.4.1); `lL`
+# and `Ll` are not valid.  Group "suffix" holds it for the type choice.
+_CPP_INT_SUFFIX = r"(?P<suffix>(?:[uU](?:ll|LL|[lL])?|(?:ll|LL|[lL])[uU]?)?)"
+RE_CPP_INT = re.compile(r"-?\d{1,20}" + _CPP_INT_SUFFIX)
+RE_CPP_HEX = re.compile(r"-?0[xX][0-9A-Fa-f]+" + _CPP_INT_SUFFIX)
+# Decimal float: a dot and/or an exponent is required (`123f` is not a C
+# literal), optional f/F/l/L suffix.
+RE_CPP_FLOAT = re.compile(r"-?(?:(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)[fFlL]?")
 
 SPACE_KINDS = (
     kinds.STRUCT_DECL,

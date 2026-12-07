@@ -427,11 +427,17 @@ class Macro(CCursor):
     """
     A macro definition (-f defines).
 
-    Only object-like macros whose replacement is one integer, hex or
-    float literal are emitted, as a typed constant.  Every other macro
-    (function-like, empty, string, any other expression) has no faithful
-    Cython declaration and is dropped; `drop_reason` names why, and the
-    caller reports it.
+    Only object-like macros whose replacement is one unparenthesised,
+    optionally negated decimal/octal or hex integer literal (with any
+    valid u/l/ll suffix) or decimal float literal (a dot and/or an
+    exponent, optional f/l suffix) are emitted, as a typed constant.
+    Every other macro (function-like, empty, string, parenthesised or
+    any other expression) has no faithful Cython declaration and is
+    dropped; `drop_reason` names why, and the caller reports it.
+
+    Integer type: `long long` with an ll/LL suffix, else `long`;
+    unsigned with a u/U suffix, or for an unsuffixed hex literal (the
+    type hex literals always had), unless the literal is negated.
     """
     DROP_FUNCTION_LIKE = "function-like"
     DROP_EMPTY = "empty"
@@ -459,12 +465,18 @@ class Macro(CCursor):
 
         if not body:
             return None, self.DROP_EMPTY
-        if re.fullmatch(RE_CPP_INT, macro_def):
-            return f"const long {name} = {macro_def}", None
-        if re.fullmatch(RE_CPP_HEX, macro_def):
-            return f"const unsigned long {name} = {macro_def}", None
+        for regex, hex_literal in ((RE_CPP_HEX, True), (RE_CPP_INT, False)):
+            m = re.fullmatch(regex, macro_def)
+            if m:
+                suffix = m.group("suffix").lower()
+                negative = macro_def.startswith('-')
+                unsigned = not negative and ('u' in suffix or
+                                             (hex_literal and not suffix))
+                width = "long long" if "ll" in suffix else "long"
+                ctype = f"unsigned {width}" if unsigned else width
+                return f"const {ctype} {name} = {macro_def}", None
         if re.fullmatch(RE_CPP_FLOAT, macro_def):
-            return f"const double {name} = {macro_def.strip('fF')}", None
+            return f"const double {name} = {macro_def.rstrip('fFlL')}", None
         # A string or character literal anywhere in the body
         # ("a", L"a", 'a', "a" "b").
         if any(t.kind == clang.cindex.TokenKind.LITERAL and
@@ -923,6 +935,7 @@ class Namespace:
         self.declared_types = dict.fromkeys([])
         self.use_whitelist = use_whitelist
         self.class_space = all(utils.is_cppclass(c) for c in cursors)
+        self._macros: Dict[clang.cindex.Cursor, Macro] = {}
 
         for cursor in self.cursors:
             for children in cursor:
@@ -970,6 +983,18 @@ class Namespace:
         """
         return len(self.children) > 0
 
+    def _specialize(self, cursor: clang.cindex.Cursor) -> CCursor:
+        """
+        specialize() for a child, with one shared Macro per macro cursor so
+        lines() and dropped_macros classify each macro once.
+        """
+        if cursor.kind != clang.cindex.CursorKind.MACRO_DEFINITION:
+            return specialize(cursor)
+        macro = self._macros.get(cursor)
+        if macro is None:
+            macro = self._macros[cursor] = specialize(cursor)
+        return macro
+
     @property
     def dropped_macros(self) -> List[Tuple[str, str, Optional[str], int]]:
         """
@@ -982,7 +1007,7 @@ class Namespace:
         for c in self.children.keys():
             if c.kind != clang.cindex.CursorKind.MACRO_DEFINITION:
                 continue
-            reason = Macro(c).drop_reason
+            reason = self._specialize(c).drop_reason
             if reason:
                 loc = c.location
                 result.append((c.spelling, reason,
@@ -1011,7 +1036,7 @@ class Namespace:
         # Dropped macros never reach block(): a child that yields no line
         # would still count as a declaration there, and a block left
         # without one needs its `pass`.
-        children = [c for c in (specialize(c) for c in self.children.keys())
+        children = [c for c in (self._specialize(c) for c in self.children.keys())
                     if not (isinstance(c, Macro) and c.drop_reason)]
         name = self.cursors[0].address if self.cursors[0].cursor.kind in SPACE_KINDS else 'toplevel'
 

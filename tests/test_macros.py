@@ -10,11 +10,16 @@ which also runs these).
 """
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
 from _harness import FIXTURES_DIR
-from test_clang_args import read_tree, run_cli
+from unittest import mock
+
+from pxdgen.cursors import Macro
+from test_clang_args import generate, read_tree, run_cli
 
 __all__ = ["MacroEmission"]
 
@@ -26,10 +31,30 @@ MIXED_DEFINES = """
 cdef extern from "mixed.h":
     const long M_INT = 42
     const long M_NEG = -7
-    const long M_UNSIGNED = 10u
+    const unsigned long M_UNSIGNED = 10u
     const unsigned long M_HEX = 0x1F
     const double M_FLOAT = 1.5
     const double M_FLOAT_F = 2.25
+    const long M_L = 5L
+    const unsigned long M_UL = 1UL
+    const unsigned long M_LU = 2lu
+    const long long M_LL = 3LL
+    const unsigned long long M_ULL = 1ULL
+    const unsigned long long M_LLU = 4llu
+    const unsigned long M_HEX_UL = 0xFFUL
+    const long M_HEX_L = 0x10L
+    const unsigned long long M_HEX_ULL = 0xFFFFFFFFFFFFFFFFULL
+    const long long M_HEX_LL = 0x7fLL
+    const long M_OCT = 010
+    const long M_NEG_HEX = -0x1
+    const long long M_NEG_HEX_ULL = -0x1ULL
+    const long M_NEG_U = -3u
+    const double M_EXP = 1e3
+    const double M_EXP_NEG = 1E-3
+    const double M_DOT_LEAD = .5
+    const double M_DOT_TRAIL = 1.
+    const double M_FLOAT_L = 1.5
+    const double M_EXP_F = 2.5e+2
     int mixed_dummy()
 
 
@@ -65,6 +90,8 @@ MIXED_DROPPED = [
     ("M_EXPR", "non-numeric", 15),
     ("M_PAREN", "non-numeric", 16),
     ("M_IDENT", "non-numeric", 17),
+    ("M_BAD_SUFFIX_MIX", "non-numeric", 38),
+    ("M_BAD_FLOAT", "non-numeric", 39),
 ]
 
 FNONLY_DROPPED = [
@@ -75,10 +102,10 @@ FNONLY_DROPPED = [
 
 
 class MacroEmission(unittest.TestCase):
-    def run_case(self, header, *extra):
+    def run_case(self, header, *extra, relpath=MACRO_DIR):
         out = tempfile.mkdtemp(prefix="pxdgen-macros-")
         try:
-            proc = run_cli(["-x", "c", "-p", MACRO_DIR, "-o", out]
+            proc = run_cli(["-x", "c", "-p", relpath, "-o", out]
                            + list(extra) + [header])
             return proc, read_tree(out)
         finally:
@@ -119,6 +146,53 @@ class MacroEmission(unittest.TestCase):
         self.assertEqual(files, {"mixed.pxd": MIXED_DEFINES})
         self.assertEqual(self.dropped_lines(proc.stderr),
                          report(MIXED, MIXED_DROPPED))
+
+    def test_emitted_constants_cythonize(self):
+        # Every emitted value form (suffixes, negated hex, exponent, bare
+        # dot) must be accepted by Cython in a cimported pxd.
+        out = tempfile.mkdtemp(prefix="pxdgen-macros-cy-")
+        try:
+            proc = run_cli(["-x", "c", "-p", MACRO_DIR, "-o", out, "-j", "1",
+                            "-f", "defines", MIXED])
+            self.assert_clean(proc)
+            names = [line.split()[-3] for line in MIXED_DEFINES.splitlines()
+                     if line.strip().startswith("const ")]
+            pyx = os.path.join(out, "use_mixed.pyx")
+            with open(pyx, "w") as f:
+                f.write("# cython: language_level=3\ncimport mixed as m\n")
+                for name in names:
+                    f.write(f"print(m.{name})\n")
+            cy = subprocess.run([sys.executable, "-m", "cython", "-3", "-I", out, pyx],
+                                capture_output=True, text=True, timeout=300)
+            self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
+        finally:
+            shutil.rmtree(out)
+
+    def test_skipped_file_reports_nothing(self):
+        # No module path (the header is outside -p/-P): the namespace is
+        # skipped, so its macros are not reported either.
+        proc, files = self.run_case(MIXED, "-j", "1", "-f", "defines",
+                                    relpath=os.path.join(FIXTURES_DIR, "classify"))
+        self.assert_clean(proc)
+        self.assertEqual(files, {})
+        self.assertIn("Could not find module path", proc.stderr)
+        self.assertEqual(self.dropped_lines(proc.stderr), [])
+
+    def test_each_macro_classified_once(self):
+        # lines() and dropped_macros share one Macro per cursor.
+        calls = []
+        real = Macro._evaluate
+
+        def counting(macro):
+            calls.append(macro.cursor.spelling)
+            return real(macro)
+
+        with mock.patch.object(Macro, "_evaluate", counting):
+            files = generate(["-x", "c", "-p", MACRO_DIR, "-f", "defines", MIXED])
+        self.assertEqual(files, {"mixed.pxd": MIXED_DEFINES})
+        own = [c for c in calls if c.startswith(("M_", "MIXED_H"))]
+        self.assertEqual(len(own), len(set(own)), own)
+        self.assertEqual(len(own), 36)  # every #define in mixed.h
 
     def test_without_defines_flag_unchanged(self):
         # No PARSE_DETAILED_PROCESSING_RECORD: no macro cursor, no report.
