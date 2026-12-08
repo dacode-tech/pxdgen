@@ -296,7 +296,8 @@ class PxdGen:
                 file,
                 valid_headers,
                 search_paths,
-                verbose=self.opts.verbose
+                verbose=self.opts.verbose,
+                clang_args=self.clang_args
             )
 
             if not pxspace.has_declarations:
@@ -325,8 +326,9 @@ class PxdGen:
                 px_log(f"{SEVERITY[2]}:Could not find module path for {file}", source="PxdGen")
                 continue
 
-            # -f defines: macros without a numeric constant form are not
-            # emitted. Report each one as a warning on stderr, independent
+            # -f defines: macros without a typed constant declaration
+            # (D14) are not emitted. Report each one as a warning on
+            # stderr, independent
             # of -v, only for a namespace that is written (a skipped file
             # reports none). Plain text, one fixed prefix, so the line is
             # stable for grep whatever the terminal.

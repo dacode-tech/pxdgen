@@ -1,11 +1,11 @@
 """
-Tests for -f defines macro emission (the b2 policy, best effort since
-U74): object-like macros whose body is one integer, hex or float
-literal, optionally with one unary +/- and wrapped in any number of
-balanced parentheses, become typed constants; function-like, empty,
-string and expression macros are dropped, and each drop is reported once
-as a warning on stderr, without -v, while a run with -o keeps stdout
-empty.
+Tests for -f defines macro emission (D14, qemu:U83): an object-like
+macro that is a valid constant expression becomes a typed declaration
+without an initializer, `const <canonical C type> NAME`, the type read
+from a `__typeof__(NAME)` probe; function-like, empty, non-constant,
+non-narrow string, unsupported-type and redefined macros are dropped,
+and each drop is reported once as a warning on stderr, without -v, while
+a run with -o keeps stdout empty.
 
 Run from anywhere: python tests/test_macros.py (or tests/run_tests.py,
 which also runs these).
@@ -14,12 +14,14 @@ import os
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import unittest
 
 from _harness import FIXTURES_DIR
 from unittest import mock
 
+from pxdgen import cursors
 from pxdgen.cursors import Macro
 from test_clang_args import generate, read_tree, run_cli
 
@@ -27,49 +29,89 @@ __all__ = ["MacroEmission"]
 
 MACRO_DIR = os.path.join(FIXTURES_DIR, "macros")
 MIXED = os.path.join(MACRO_DIR, "mixed.h")
+TYPES = os.path.join(MACRO_DIR, "types.h")
 FNONLY = os.path.join(MACRO_DIR, "fnonly.h")
 
 MIXED_DEFINES = """
 cdef extern from "mixed.h":
-    const long M_INT = 42
-    const long M_NEG = -7
-    const unsigned long M_UNSIGNED = 10u
-    const unsigned long M_HEX = 0x1F
-    const double M_FLOAT = 1.5
-    const double M_FLOAT_F = 2.25
-    const long M_PAREN = 5
-    const long M_L = 5L
-    const unsigned long M_UL = 1UL
-    const unsigned long M_LU = 2lu
-    const long long M_LL = 3LL
-    const unsigned long long M_ULL = 1ULL
-    const unsigned long long M_LLU = 4llu
-    const unsigned long M_HEX_UL = 0xFFUL
-    const long M_HEX_L = 0x10L
-    const unsigned long long M_HEX_ULL = 0xFFFFFFFFFFFFFFFFULL
-    const long long M_HEX_LL = 0x7fLL
-    const long M_OCT = 010
-    const long M_NEG_HEX = -0x1
-    const long long M_NEG_HEX_ULL = -0x1ULL
-    const long M_NEG_U = -3u
-    const double M_EXP = 1e3
-    const double M_EXP_NEG = 1E-3
-    const double M_DOT_LEAD = .5
-    const double M_DOT_TRAIL = 1.
-    const double M_FLOAT_L = 1.5
-    const double M_EXP_F = 2.5e+2
-    const long M_PAREN_NEG = -5
-    const long M_PAREN2 = 5
-    const long M_PAREN_HEX_NEG = -0x1F
-    const unsigned long long M_PAREN_HEX = 0x1FULL
-    const double M_PAREN_FLOAT = -1.5e3
-    const long M_PLUS = 5
-    const unsigned long M_PLUS_HEX = 0x10
-    const long M_PAREN_COMMENT = 5
-    const long M_PAREN_COMMENT_AFTER = 5
-    const long M_SPACED_NEG = -5
-    const unsigned long M_SPACED_PLUS = 0x10
+    const int M_INT
+    const int M_NEG
+    const unsigned int M_UNSIGNED
+    const int M_HEX
+    const double M_FLOAT
+    const float M_FLOAT_F
+    const char* M_STR
+    const int M_CHAR
+    const int M_EXPR
+    const int M_PAREN
+    const int M_IDENT
+    const long M_L
+    const unsigned long M_UL
+    const unsigned long M_LU
+    const long long M_LL
+    const unsigned long long M_ULL
+    const unsigned long long M_LLU
+    const unsigned long M_HEX_UL
+    const long M_HEX_L
+    const unsigned long long M_HEX_ULL
+    const long long M_HEX_LL
+    const int M_OCT
+    const int M_NEG_HEX
+    const unsigned long long M_NEG_HEX_ULL
+    const unsigned int M_NEG_U
+    const double M_EXP
+    const double M_EXP_NEG
+    const double M_DOT_LEAD
+    const double M_DOT_TRAIL
+    const long double M_FLOAT_L
+    const float M_EXP_F
+    const int M_PAREN_NEG
+    const int M_PAREN2
+    const int M_PAREN_HEX_NEG
+    const unsigned long long M_PAREN_HEX
+    const float M_PAREN_FLOAT
+    const int M_PLUS
+    const int M_PLUS_HEX
+    const int M_PAREN_SPLIT
+    const unsigned long long M_NOT
+    const int M_OR
+    const int M_SIGN2
+    const int M_DSIGN
+    const int M_PAREN_IDENT
+    const int M_PAREN_COMMENT
+    const int M_PAREN_COMMENT_AFTER
+    const int M_PLUS_PAREN
+    const char* M_PAREN_STR
+    const int M_SPACED_NEG
+    const int M_SPACED_PLUS
     int mixed_dummy()
+
+
+"""
+
+TYPES_DEFINES = """
+cdef extern from "types.h":
+    const char T_CHAR
+    const signed char T_SCHAR
+    const unsigned char T_UCHAR
+    const short T_SHORT
+    const unsigned short T_USHORT
+    const bint T_BOOL
+    const int T_ENUM_CONST
+    const unsigned int T_ENUM_CAST
+    const char* T_STR_PTR
+    const char* T_STR_CAT
+    const unsigned int T_AFTER
+    const int T_OVERFLOW
+    const unsigned long long T_REDEF
+    cdef enum t_color:
+        T_RED = 0
+        T_GREEN = 5
+    ctypedef struct t_rec:
+        int a
+    extern int t_var
+    int t_fn()
+    int types_dummy()
 
 
 """
@@ -98,29 +140,39 @@ def report(header, entries):
 
 MIXED_DROPPED = [
     ("MIXED_H", "empty", 5),
-    ("M_STR", "string", 12),
-    ("M_CHAR", "string", 13),
     ("M_FN", "function-like", 14),
     ("M_FN0", "function-like", 15),
-    ("M_EXPR", "non-numeric", 16),
-    ("M_IDENT", "non-numeric", 18),
-    ("M_BAD_SUFFIX_MIX", "non-numeric", 39),
-    ("M_BAD_FLOAT", "non-numeric", 40),
+    ("M_BAD_SUFFIX_MIX", "non-constant", 39),
+    ("M_BAD_FLOAT", "non-constant", 40),
     ("M_PAREN_EMPTY", "empty", 48),
-    ("M_PAREN_UNBAL", "non-numeric", 49),
-    ("M_PAREN_SPLIT", "non-numeric", 50),
-    ("M_NOT", "non-numeric", 51),
-    ("M_OR", "non-numeric", 52),
-    ("M_SIGN2", "non-numeric", 53),
-    ("M_DSIGN", "non-numeric", 54),
-    ("M_PAREN_IDENT", "non-numeric", 55),
+    ("M_PAREN_UNBAL", "non-constant", 49),
     ("M_COMMENT_ONLY", "empty", 58),
     ("M_PAREN_NONE", "empty", 59),
-    ("M_DNEG", "non-numeric", 60),
-    ("M_PLUS_PAREN", "non-numeric", 61),
-    ("M_PAREN_STR", "string", 62),
-    ("M_TWO_LITERALS", "non-numeric", 63),
-    ("M_PAREN_TWO", "non-numeric", 64),
+    ("M_DNEG", "non-constant", 60),
+    ("M_TWO_LITERALS", "non-constant", 63),
+    ("M_PAREN_TWO", "non-constant", 64),
+]
+
+TYPES_DROPPED = [
+    ("TYPES_H", "empty", 5),
+    ("T_WIDE", "string", 20),
+    ("T_U32", "string", 21),
+    ("T_NULL", "unsupported-type", 22),
+    ("T_ADDR", "unsupported-type", 23),
+    ("T_INT128", "unsupported-type", 24),
+    ("T_VAR", "non-constant", 25),
+    ("T_FN", "non-constant", 26),
+    ("T_TYPE", "non-constant", 27),
+    ("T_STRUCT", "non-constant", 28),
+    ("T_STATIC", "non-constant", 29),
+    ("T_TYPEDEF", "non-constant", 30),
+    ("T_DECL", "non-constant", 31),
+    ("T_COMMA", "non-constant", 32),
+    ("T_UNDECLARED", "non-constant", 33),
+    ("T_STMT", "non-constant", 34),
+    ("T_BRACKET", "non-constant", 35),
+    ("T_REDEF", "redefined", 38),
+    ("T_GONE", "non-constant", 41),
 ]
 
 FNONLY_DROPPED = [
@@ -150,7 +202,7 @@ class MacroEmission(unittest.TestCase):
         self.assertNotIn("Error: file=", proc.stderr)
         self.assertNotIn("Traceback", proc.stderr)
 
-    def test_numeric_emitted_rest_dropped(self):
+    def test_typed_emitted_rest_dropped(self):
         proc, files = self.run_case(MIXED, "-j", "1", "-f", "defines")
         self.assert_clean(proc)
         self.assertEqual(files, {"mixed.pxd": MIXED_DEFINES})
@@ -179,27 +231,126 @@ class MacroEmission(unittest.TestCase):
         self.assertEqual(self.dropped_lines(proc.stderr),
                          report(MIXED, MIXED_DROPPED))
 
-    def test_emitted_constants_cythonize(self):
-        # Every emitted value form (suffixes, negated hex, exponent, bare
-        # dot, stripped parentheses and comments, unary +) must be
-        # accepted by Cython in a cimported pxd.
+    def compile_constants(self, header, defines, *extra):
+        """
+        Cythonize a stub that reads every declared constant of `header`
+        through a cimport and, when a C compiler is available, compile the
+        C output against the header: the declaration has no initializer,
+        so the C compiler evaluates each macro body.
+        """
         out = tempfile.mkdtemp(prefix="pxdgen-macros-cy-")
         try:
             proc = run_cli(["-x", "c", "-p", MACRO_DIR, "-o", out, "-j", "1",
-                            "-f", "defines", MIXED])
+                            "-f", "defines"] + list(extra) + [header])
             self.assert_clean(proc)
-            names = [line.split()[-3] for line in MIXED_DEFINES.splitlines()
+            module = os.path.splitext(os.path.basename(header))[0]
+            names = [line.split()[-1] for line in defines.splitlines()
                      if line.strip().startswith("const ")]
-            pyx = os.path.join(out, "use_mixed.pyx")
+            self.assertTrue(names)
+            pyx = os.path.join(out, f"use_{module}.pyx")
             with open(pyx, "w") as f:
-                f.write("# cython: language_level=3\ncimport mixed as m\n")
+                f.write(f"# cython: language_level=3\ncimport {module} as m\n")
                 for name in names:
                     f.write(f"print(m.{name})\n")
             cy = subprocess.run([sys.executable, "-m", "cython", "-3", "-I", out, pyx],
                                 capture_output=True, text=True, timeout=300)
             self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
+            cc = shutil.which("cc") or shutil.which("gcc")
+            if cc:
+                c = subprocess.run([cc, "-fsyntax-only", "-I", MACRO_DIR,
+                                    "-I", sysconfig.get_paths()["include"],
+                                    pyx[:-len(".pyx")] + ".c"],
+                                   capture_output=True, text=True, timeout=300)
+                self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
         finally:
             shutil.rmtree(out)
+
+    def test_emitted_constants_cythonize(self):
+        # Every emitted form (suffixes, negated hex, exponent, bare dot,
+        # parentheses, comments, unary +, expressions, aliases, strings)
+        # must be accepted by Cython in a cimported pxd and by the C
+        # compiler.
+        self.compile_constants(MIXED, MIXED_DEFINES)
+
+    def test_probed_types(self):
+        # Char/short/_Bool/enum/long double types, string pointers and
+        # concatenations are declared; pointers, __int128, wide strings,
+        # type names, statements, declarations, variables, functions,
+        # undeclared names and #undef'd macros are not.  --clang-arg=-Werror
+        # must not reject T_OVERFLOW: the probe runs with -w.
+        proc, files = self.run_case(TYPES, "-j", "1", "-f", "defines",
+                                    "--clang-arg=-Werror")
+        self.assert_clean(proc)
+        self.assertEqual(files, {"types.pxd": TYPES_DEFINES})
+        self.assertEqual(self.dropped_lines(proc.stderr),
+                         report(TYPES, TYPES_DROPPED))
+
+    def test_probed_types_compile(self):
+        self.compile_constants(TYPES, TYPES_DEFINES)
+
+    def test_redefined_declared_once(self):
+        # The probe types the definition in force after the header; the
+        # earlier definition is dropped, never declared twice.
+        proc, files = self.run_case(TYPES, "-j", "1", "-f", "defines")
+        self.assert_clean(proc)
+        lines = files["types.pxd"].splitlines()
+        self.assertEqual([l for l in lines if "T_REDEF" in l],
+                         ["    const unsigned long long T_REDEF"])
+
+    def test_no_candidate_no_probe(self):
+        # registerfields.h shape: only function-like and empty macros, so
+        # no probe parse runs at all.
+        calls = []
+        real = cursors.probe_macro_types
+
+        def counting(*a, **kw):
+            calls.append(a[2])
+            return real(*a, **kw)
+
+        with mock.patch.object(cursors, "probe_macro_types", counting):
+            self.assertEqual(generate(["-x", "c", "-p", MACRO_DIR, "-f", "defines", FNONLY]),
+                             {"fnonly.pxd": FNONLY_DEFINES})
+            self.assertEqual(calls, [])
+            generate(["-x", "c", "-p", MACRO_DIR, "-f", "defines", MIXED])
+        self.assertEqual(len(calls), 1)
+        self.assertIn("M_EXPR", calls[0])
+        self.assertNotIn("M_FN", calls[0])
+        self.assertNotIn("MIXED_H", calls[0])
+
+    def test_probe_is_a_type_query_only(self):
+        # The probe parse changes nothing but the macro lines: with every
+        # probe failing, the other declarations, the forward declarations
+        # and the imports are the same.
+        def failing(main_header, clang_args, names):
+            return dict.fromkeys(names)
+
+        probed = generate(["-x", "c", "-p", MACRO_DIR, "-f", "defines", TYPES])
+        with mock.patch.object(cursors, "probe_macro_types", failing):
+            unprobed = generate(["-x", "c", "-p", MACRO_DIR, "-f", "defines", TYPES])
+        keep = (lambda t: [l for l in t.splitlines()
+                           if not l.strip().startswith("const ")])
+        self.assertEqual(keep(probed["types.pxd"]), keep(unprobed["types.pxd"]))
+        self.assertNotIn("const ", unprobed["types.pxd"])
+
+    def test_probe_reparses_after_a_failure(self):
+        # A rejected probe may disturb the probes after it, so the accepted
+        # names are parsed again on their own.
+        seen = []
+        real = cursors._probe_once
+
+        def counting(main_header, clang_args, names):
+            seen.append(list(names))
+            return real(main_header, clang_args, names)
+
+        with mock.patch.object(cursors, "_probe_once", counting):
+            types = cursors.probe_macro_types(
+                TYPES, ["-x", "c"], ["T_DECL", "T_STATIC", "T_AFTER", "T_STR_CAT"])
+        self.assertEqual(seen, [["T_DECL", "T_STATIC", "T_AFTER", "T_STR_CAT"],
+                                ["T_AFTER", "T_STR_CAT"]])
+        self.assertIsNone(types["T_DECL"])
+        self.assertIsNone(types["T_STATIC"])
+        self.assertEqual(types["T_AFTER"].spelling, "const unsigned int")
+        self.assertEqual(Macro.cython_type(types["T_STR_CAT"]), "char*")
 
     def test_skipped_file_reports_nothing(self):
         # No module path (the header is outside -p/-P): the namespace is

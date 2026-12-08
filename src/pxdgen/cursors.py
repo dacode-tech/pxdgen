@@ -427,31 +427,165 @@ class Macro(CCursor):
     """
     A macro definition (-f defines).
 
-    Best effort: an object-like macro whose replacement is a numeric
-    literal is emitted as a typed constant.  Any number of balanced
-    parentheses wrapping the whole replacement are stripped first
-    (`(5)`, `((-0x1F))`), then one optional unary `+` or `-` may precede
-    the literal.  The literal is a decimal/octal or hex integer (with
-    any valid u/l/ll suffix) or a decimal float (a dot and/or an
-    exponent, optional f/l suffix).  General constant expressions are
-    not evaluated: every other macro (function-like, empty, string,
-    identifier, other operators, unbalanced parentheses) has no faithful
-    Cython declaration and is dropped; `drop_reason` names why, and the
-    caller reports it as a warning.
+    D14 (qemu:U83): an object-like macro that is a valid constant
+    expression is emitted as a typed declaration without an initializer,
+    `const <canonical C type> NAME`; the C compiler evaluates the body
+    wherever Cython uses the name.  The type is not inferred from the
+    tokens: the owning Namespace asks libclang for it with a
+    `__typeof__(NAME)` probe (see `probe_macro_types`) and hands the
+    result to `set_probe`.
 
-    Integer type: `long long` with an ll/LL suffix, else `long`;
-    unsigned with a u/U suffix, or for an unsuffixed hex literal (the
-    type hex literals always had), unless the literal is negated.  The
-    emitted value drops the parentheses and a unary `+`.
+    Classification, in order:
+
+    - function-like: dropped (`function-like`);
+    - no tokens after the name, comments ignored, or only balanced
+      parentheses (`()`, `(( ))`): dropped (`empty`);
+    - a `;`, `{` or `}` token, or unbalanced `()`/`[]`: no expression
+      can contain them, so the macro is dropped (`non-constant`) without
+      a probe, which also keeps a broken body out of the probe source;
+    - a candidate that a later definition of the same name replaces:
+      dropped (`redefined`), so a name is declared at most once;
+    - every other macro is a probe candidate: a probe that does not
+      compile as a static constant initializer gives `non-constant`; a
+      constant of a type with no Cython-known canonical spelling gives
+      `string` for a non-narrow string literal and `unsupported-type`
+      otherwise; the rest is emitted.
+
+    Emitted types (from the canonical type, qualifiers dropped): the C
+    integer and floating types by their canonical spelling, `_Bool` as
+    `bint`, an enumeration as its underlying integer type, and a narrow
+    character array or pointer to char (a string literal) as
+    `const char*`.  Typedef names never appear.
     """
     DROP_FUNCTION_LIKE = "function-like"
     DROP_EMPTY = "empty"
     DROP_STRING = "string"
-    DROP_EXPRESSION = "non-numeric"
+    DROP_NON_CONSTANT = "non-constant"
+    DROP_UNSUPPORTED_TYPE = "unsupported-type"
+    DROP_REDEFINED = "redefined"
+
+    _UNPROBED = object()
+    _REDEFINED = object()
 
     def __init__(self, cursor):
         super().__init__(cursor)
         self._result = None
+        self._tokens = None
+        self._probe = Macro._UNPROBED
+
+    def _classify_tokens(self) -> Tuple[Optional[str], List[str]]:
+        """
+        The token stage, which needs no probe.
+
+        @return: (drop reason, None) for a macro dropped on its tokens,
+                 or (None, body token spellings) for a probe candidate.
+        """
+        if self._tokens is None:
+            self._tokens = self._token_stage()
+        return self._tokens
+
+    def _token_stage(self) -> Tuple[Optional[str], List[str]]:
+        if self.cursor.is_macro_function():
+            return self.DROP_FUNCTION_LIKE, None
+        tokens = list(self.cursor.get_tokens())
+        # libclang yields the comments inside the replacement as COMMENT
+        # tokens; they are not part of the value.
+        body = [t.spelling for t in tokens[1:]
+                if t.kind != clang.cindex.TokenKind.COMMENT]
+        if not [t for t in body if t not in ('(', ')')]:
+            # `#define X`, `()`, `(( ))`: nothing to evaluate.
+            return self.DROP_EMPTY, None
+        if not self._balanced(body):
+            return self.DROP_NON_CONSTANT, None
+        return None, body
+
+    @staticmethod
+    def _balanced(body: List[str]) -> bool:
+        """
+        Whether a replacement can stand inside one declaration: no
+        statement or block punctuation and balanced `()`/`[]`.
+        """
+        stack = []
+        pairs = {')': '(', ']': '['}
+        for t in body:
+            if t in (';', '{', '}'):
+                return False
+            if t in ('(', '['):
+                stack.append(t)
+            elif t in pairs:
+                if not stack or stack.pop() != pairs[t]:
+                    return False
+        return not stack
+
+    @property
+    def probe_candidate(self) -> bool:
+        """Whether the type of this macro must be probed."""
+        return self._classify_tokens()[0] is None
+
+    def set_probe(self, result: Optional[clang.cindex.Type]) -> None:
+        """
+        Record the probe outcome: the canonical type of
+        `__typeof__(NAME)` when `static const __typeof__(NAME) p = NAME;`
+        compiled, else None.  Must precede the first evaluation.
+        """
+        self._probe = result
+
+    def set_redefined(self) -> None:
+        """
+        Mark a definition that a later definition of the same name in the
+        header replaces; it is dropped as `redefined`.
+        """
+        self._probe = Macro._REDEFINED
+
+    @property
+    def probe_type(self) -> Optional[str]:
+        """The probed canonical type spelling, for diagnostics."""
+        if isinstance(self._probe, clang.cindex.Type):
+            return self._probe.spelling
+        return None
+
+    # Canonical type kinds with a Cython-known spelling.
+    _SCALARS = {
+        clang.cindex.TypeKind.BOOL: "bint",
+        clang.cindex.TypeKind.CHAR_S: "char",
+        clang.cindex.TypeKind.CHAR_U: "char",
+        clang.cindex.TypeKind.SCHAR: "signed char",
+        clang.cindex.TypeKind.UCHAR: "unsigned char",
+        clang.cindex.TypeKind.SHORT: "short",
+        clang.cindex.TypeKind.USHORT: "unsigned short",
+        clang.cindex.TypeKind.INT: "int",
+        clang.cindex.TypeKind.UINT: "unsigned int",
+        clang.cindex.TypeKind.LONG: "long",
+        clang.cindex.TypeKind.ULONG: "unsigned long",
+        clang.cindex.TypeKind.LONGLONG: "long long",
+        clang.cindex.TypeKind.ULONGLONG: "unsigned long long",
+        clang.cindex.TypeKind.FLOAT: "float",
+        clang.cindex.TypeKind.DOUBLE: "double",
+        clang.cindex.TypeKind.LONGDOUBLE: "long double",
+    }
+    _NARROW_CHARS = (clang.cindex.TypeKind.CHAR_S, clang.cindex.TypeKind.CHAR_U)
+    _ARRAYS = (clang.cindex.TypeKind.CONSTANTARRAY,
+               clang.cindex.TypeKind.INCOMPLETEARRAY)
+
+    @classmethod
+    def cython_type(cls, ctype: clang.cindex.Type) -> Optional[str]:
+        """
+        The Cython spelling for a probed canonical type, or None when
+        there is no faithful builtin spelling.
+        """
+        kind = ctype.kind
+        if kind == clang.cindex.TypeKind.ENUM:
+            decl = ctype.get_declaration()
+            return cls._SCALARS.get(decl.enum_type.get_canonical().kind)
+        if kind in cls._SCALARS:
+            return cls._SCALARS[kind]
+        if kind in cls._ARRAYS:
+            element = ctype.get_array_element_type().get_canonical()
+            return "char*" if element.kind in cls._NARROW_CHARS else None
+        if kind == clang.cindex.TypeKind.POINTER:
+            pointee = ctype.get_pointee().get_canonical()
+            return "char*" if pointee.kind in cls._NARROW_CHARS else None
+        return None
 
     def _evaluate(self) -> Tuple[Optional[str], Optional[str]]:
         """
@@ -460,75 +594,22 @@ class Macro(CCursor):
         @return: (declaration line, None) for an emitted constant, or
                  (None, drop reason) for a dropped macro.
         """
-        if self.cursor.is_macro_function():
-            return None, self.DROP_FUNCTION_LIKE
-
-        tokens = list(self.cursor.get_tokens())
-        name = tokens[0].spelling if tokens else self.cursor.spelling
-        # libclang yields the comments inside the replacement as COMMENT
-        # tokens; they are not part of the value.
-        body = [t for t in tokens[1:]
-                if t.kind != clang.cindex.TokenKind.COMMENT]
-
-        if not body:
-            return None, self.DROP_EMPTY
-        expr = self._strip_parentheses(body)
-        if not expr:
-            # `()`, `(( ))`: nothing left once the wrapping is removed.
-            return None, self.DROP_EMPTY
-        sign = ''
-        if expr[0].spelling in ('+', '-'):
-            sign = '' if expr[0].spelling == '+' else '-'
-            expr = expr[1:]
-        # Exactly one unary sign and then exactly one literal token:
-        # `+-5`, `--5`, `+(5)` and `1 2` stay expressions.
-        if len(expr) == 1:
-            literal = expr[0].spelling
-            value = sign + literal
-            for regex, hex_literal in ((RE_CPP_HEX, True),
-                                       (RE_CPP_INT, False)):
-                m = re.fullmatch(regex, literal)
-                if m:
-                    suffix = m.group("suffix").lower()
-                    unsigned = not sign and ('u' in suffix or
-                                             (hex_literal and not suffix))
-                    width = "long long" if "ll" in suffix else "long"
-                    ctype = f"unsigned {width}" if unsigned else width
-                    return f"const {ctype} {name} = {value}", None
-            if re.fullmatch(RE_CPP_FLOAT, literal):
-                return f"const double {name} = {value.rstrip('fFlL')}", None
-        # A string or character literal anywhere in the body
-        # ("a", L"a", 'a', "a" "b").
-        if any(t.kind == clang.cindex.TokenKind.LITERAL and
-               t.spelling.endswith(('"', "'")) for t in body):
-            return None, self.DROP_STRING
-        return None, self.DROP_EXPRESSION
-
-    @staticmethod
-    def _strip_parentheses(tokens: list) -> list:
-        """
-        Remove every pair of balanced parentheses that wraps the whole
-        token list: `((5))` -> `5`, while `(1) + (2)` and an unbalanced
-        `(5` are returned unchanged.
-
-        @param tokens: The replacement tokens of a macro.
-        @return: The tokens inside the outermost non-wrapping level.
-        """
-        while (len(tokens) >= 2 and tokens[0].spelling == '(' and
-               tokens[-1].spelling == ')'):
-            depth = 0
-            for i, t in enumerate(tokens):
-                if t.spelling == '(':
-                    depth += 1
-                elif t.spelling == ')':
-                    depth -= 1
-                    if depth == 0 and i != len(tokens) - 1:
-                        # The first `(` closes before the end: not a wrapper.
-                        return tokens
-            if depth != 0:
-                return tokens
-            tokens = tokens[1:-1]
-        return tokens
+        reason, body = self._classify_tokens()
+        if reason:
+            return None, reason
+        if self._probe is Macro._REDEFINED:
+            return None, self.DROP_REDEFINED
+        if not isinstance(self._probe, clang.cindex.Type):
+            # Unprobed or not a constant initializer.
+            return None, self.DROP_NON_CONSTANT
+        ctype = self.cython_type(self._probe)
+        if ctype is None:
+            # A wide/UTF-16/UTF-32 string literal is a constant array of a
+            # non-char type: keep its b2 reason.
+            if any(t.endswith('"') for t in body):
+                return None, self.DROP_STRING
+            return None, self.DROP_UNSUPPORTED_TYPE
+        return f"const {ctype} {self.cursor.spelling}", None
 
     @property
     def _evaluated(self) -> Tuple[Optional[str], Optional[str]]:
@@ -545,7 +626,7 @@ class Macro(CCursor):
 
     def lines(self, **kwargs) -> Generator[str, None, None]:
         """
-        The lines for this macro definition: one typed constant, or
+        The lines for this macro definition: one typed declaration, or
         nothing for a dropped macro.
 
         @param kwargs: Optional keyword arguments.
@@ -554,6 +635,85 @@ class Macro(CCursor):
         declaration = self._evaluated[0]
         if declaration is not None:
             yield declaration
+
+
+PROBE_PREFIX = "__pxdgen_probe_"
+
+
+def _probe_once(main_header: str, clang_args: List[str],
+                names: List[str]) -> List[Optional[clang.cindex.Type]]:
+    """
+    One probe parse: an unsaved source that includes the main header and
+    declares `static const __typeof__(NAME) __pxdgen_probe_N = NAME;` on
+    line N + 2 for each name.
+
+    @return: per name, the canonical type of its probe VarDecl, or None
+             when the declaration is missing or has an error on its line.
+    """
+    ext = ".cpp" if main_header.endswith((".hpp", ".hh", ".hxx", ".H")) else ".c"
+    probe = os.path.join(os.path.dirname(main_header), "__pxdgen_probe__" + ext)
+    include = main_header.replace("\\", "\\\\").replace('"', '\\"')
+    source = f'#include "{include}"\n' + ''.join(
+        f"static const __typeof__({n}) {PROBE_PREFIX}{i} = {n};\n"
+        for i, n in enumerate(names))
+    # -w: the probe is a type query; a warning promoted by -Werror in the
+    # build flags must not reject a constant.
+    try:
+        tu = clang.cindex.Index.create().parse(
+            probe, list(clang_args) + ["-w"], unsaved_files=[(probe, source)],
+            options=clang.cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
+    except clang.cindex.TranslationUnitLoadError:
+        return [None] * len(names)
+
+    bad = set()
+    for d in tu.diagnostics:
+        loc = d.location
+        if (d.severity >= 3 and loc.file is not None and
+                loc.file.name == probe):
+            bad.add(loc.line - 2)
+    result: List[Optional[clang.cindex.Type]] = [None] * len(names)
+    for c in tu.cursor.get_children():
+        if (c.kind != clang.cindex.CursorKind.VAR_DECL or
+                not c.spelling.startswith(PROBE_PREFIX)):
+            continue
+        loc = c.location
+        if loc.file is None or loc.file.name != probe:
+            continue
+        i = int(c.spelling[len(PROBE_PREFIX):])
+        if i < len(names) and i not in bad and loc.line - 2 == i:
+            result[i] = c.type.get_canonical()
+    return result
+
+
+def probe_macro_types(main_header: str, clang_args: List[str],
+                      names: List[str]) -> Dict[str, Optional[clang.cindex.Type]]:
+    """
+    The D14 type query: the canonical type of each object-like macro
+    named, as libclang sees `__typeof__(NAME)` after the main header with
+    the main parse's arguments, or None when `NAME` is not a valid
+    static constant initializer.  The probe is a separate translation
+    unit; the main parse, its cursors and the namespace are not touched.
+
+    A failing probe can only disturb the probes after it, so when the
+    first parse rejects any name the accepted ones are parsed again on
+    their own until a parse accepts every name it was given.
+
+    @param main_header: Absolute path of the parsed header.
+    @param clang_args: The arguments of the main parse.
+    @param names: Macro names, each once.
+    @return: {name: canonical type or None}.
+    """
+    types: Dict[str, Optional[clang.cindex.Type]] = dict.fromkeys(names)
+    pending = list(names)
+    while pending:
+        got = _probe_once(main_header, clang_args, pending)
+        accepted = [n for n, t in zip(pending, got) if t is not None]
+        for n, t in zip(pending, got):
+            types[n] = t
+        if len(accepted) == len(pending):
+            break
+        pending = accepted
+    return types
 
 
 class Function(CCursor):
@@ -959,7 +1119,7 @@ class Struct(CCursor):
 
 class Namespace:
     def __init__(self, cursors: list, recursive: bool, use_whitelist: bool, main_header: str,  valid_headers: set, search_paths: list, *_,
-                 verbose: bool = False):
+                 verbose: bool = False, clang_args: Optional[List[str]] = None):
         """
         Represents a Cython namespace declaration, given the following parameters.
 
@@ -970,6 +1130,8 @@ class Namespace:
         @param valid_headers: The set of headers being parsed.
         @param search_paths: Project search paths for resolving imports
         @param verbose: Print the namespace and collector debug trace to stdout.
+        @param clang_args: The arguments of the main parse, reused by the
+                           macro type probe (-f defines, D14).
         """
         self.cursors = [CCursor(c) for c in cursors]
         self.cpp_name = self.cursors[0].address if cursors[0].kind in SPACE_KINDS else ''
@@ -982,6 +1144,8 @@ class Namespace:
         self.use_whitelist = use_whitelist
         self.class_space = all(utils.is_cppclass(c) for c in cursors)
         self._macros: Dict[clang.cindex.Cursor, Macro] = {}
+        self.clang_args = list(clang_args or [])
+        self._macros_probed = False
 
         for cursor in self.cursors:
             for children in cursor:
@@ -1041,6 +1205,44 @@ class Namespace:
             macro = self._macros[cursor] = specialize(cursor)
         return macro
 
+    def _probe_macros(self) -> None:
+        """
+        Give every object-like macro child its probed type (D14) before
+        the first one is evaluated.  One probe parse covers the namespace;
+        a namespace without candidates parses nothing.
+
+        A name defined more than once in the header (`#undef` and a new
+        `#define`) is probed once: the probe sees the definition in force
+        after the header, which is the one the C compiler uses wherever
+        Cython names the macro.  Only the last candidate definition of the
+        name is declared; the earlier ones are dropped as `redefined`, so
+        the pxd never declares a name twice.
+        """
+        if self._macros_probed:
+            return
+        self._macros_probed = True
+        candidates = []
+        for c in self.children.keys():
+            if c.kind != clang.cindex.CursorKind.MACRO_DEFINITION:
+                continue
+            macro = self._specialize(c)
+            if macro.probe_candidate:
+                candidates.append(macro)
+        if not candidates:
+            return
+        last = {m.cursor.spelling: m for m in candidates}
+        types = probe_macro_types(self.main_header, self.clang_args, list(last))
+        for macro in candidates:
+            name = macro.cursor.spelling
+            if last[name] is macro:
+                macro.set_probe(types[name])
+            else:
+                macro.set_redefined()
+
+    def _macro_drop_reason(self, cursor: clang.cindex.Cursor) -> Optional[str]:
+        self._probe_macros()
+        return self._specialize(cursor).drop_reason
+
     @property
     def dropped_macros(self) -> List[Tuple[str, str, Optional[str], int]]:
         """
@@ -1053,7 +1255,7 @@ class Namespace:
         for c in self.children.keys():
             if c.kind != clang.cindex.CursorKind.MACRO_DEFINITION:
                 continue
-            reason = self._specialize(c).drop_reason
+            reason = self._macro_drop_reason(c)
             if reason:
                 loc = c.location
                 result.append((c.spelling, reason,
@@ -1082,6 +1284,7 @@ class Namespace:
         # Dropped macros never reach block(): a child that yields no line
         # would still count as a declaration there, and a block left
         # without one needs its `pass`.
+        self._probe_macros()
         children = [c for c in (self._specialize(c) for c in self.children.keys())
                     if not (isinstance(c, Macro) and c.drop_reason)]
         name = self.cursors[0].address if self.cursors[0].cursor.kind in SPACE_KINDS else 'toplevel'
