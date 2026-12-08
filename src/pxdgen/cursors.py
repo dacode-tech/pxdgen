@@ -1241,7 +1241,12 @@ class Namespace:
                 print(f"C: {d.spelling}({hash(d)}) {d.kind} {d.location}")
             print("====================")
 
-        self.collector = DeclCollector(self.main_header, self.valid_headers, self.children,
+        # The collector's scope is the main header only (D15, U88): every
+        # other header, parsed or not, is external to it, exactly as in file
+        # mode, so a -r/-w run changes which files are generated, not what
+        # each one declares.  valid_headers keeps its meaning for
+        # find_namespaces and import_strings.
+        self.collector = DeclCollector(self.main_header, {self.main_header}, self.children,
                                        verbose=verbose)
         for child in self.children.keys():
             self._fill_declarations(parent=None, cursor=child, depth=0, import_parent=None)
@@ -1744,19 +1749,23 @@ class Require(NamedTuple):
 
 
 class DeclCollector:
-    def __init__(self, main_header: str, valid_headers: set, children: dict,
+    def __init__(self, main_header: str, scope: set, children: dict,
                  verbose: bool = False):
         """
         Collects the forward declarations and imports one namespace of one
         (translation unit, main header) needs, with an explicit worklist.
 
         @param main_header: The header file declarations are accepted from.
-        @param valid_headers: The set of headers being parsed.
+        @param scope: The headers the collector treats as parsed; every
+                      other header is external.  Namespace passes
+                      {main_header} (D15, U88), so a directory-mode run
+                      collects exactly as file mode.  The classifiers'
+                      `valid_headers` parameter receives this set.
         @param children: The namespace's top-level children (read only).
         @param verbose: Print the collector debug trace to stdout.
         """
         self.main_header = main_header
-        self.valid_headers = valid_headers
+        self.scope = scope
         self.children = children
         self.debug = verbose
         # Keyed by the Cursor: hash is clang_hashCursor (kind + one data
@@ -1855,7 +1864,7 @@ class DeclCollector:
 
         parent_kind = parent.kind if parent else None
         decision = classify_context(bool(import_parent), import_parent_file, parent_kind,
-                                    self.valid_headers)
+                                    self.scope)
         if decision is not None:
             # Skip 1 records no Requirement, as before R4.
             if debug:
@@ -1864,7 +1873,7 @@ class DeclCollector:
 
         # Pre-order: a record named only through its typedef.
         if parent_kind == clang.cindex.CursorKind.TYPEDEF_DECL and cursor.kind in ANON_KINDS:
-            if (utils.is_anonymous(cursor) and cursor_file not in self.valid_headers
+            if (utils.is_anonymous(cursor) and cursor_file not in self.scope
                     and parent.underlying_typedef_type.get_declaration() != cursor):
                 # An anonymous record inside the declarator of a typedef
                 # outside the parsed headers (`typedef struct {...} *P;`,
@@ -1877,7 +1886,7 @@ class DeclCollector:
                 return
             spec = specialize(cursor)
             decision = classify_typedef_record(cursor_file, spec.cursor.kind,
-                                               spec in self.project_imports, self.valid_headers)
+                                               spec in self.project_imports, self.scope)
             self._record(spec, decision, depth)
             return
 
@@ -1898,7 +1907,7 @@ class DeclCollector:
                 children.append(Visit(child, cursor, cursor, depth + 1))
                 continue
 
-            if child_file in self.valid_headers:
+            if child_file in self.scope:
                 if debug:
                     print(f"{'  ' * depth}Valid header child: {child.spelling} [{child.kind}] {child_file}")
                 continue
@@ -1935,7 +1944,7 @@ class DeclCollector:
                     referenced.spelling == parent.spelling,
                     cursor_file == self.main_header,
                     bool(STD_IMPORTS.get(spec.address)),
-                    spec in self.project_imports, self.valid_headers)
+                    spec in self.project_imports, self.scope)
                 if decision is not None:
                     self._record(spec, decision, depth + 1)
                     return
@@ -1952,7 +1961,7 @@ class DeclCollector:
                     bool(STD_IMPORTS.get(spec.address)),
                     spec in self.project_imports,
                     parent_kind in MAIN_DECLARATOR_KINDS,
-                    self.valid_headers, self.main_header)
+                    self.scope, self.main_header)
                 if decision is not None:
                     self._record(spec, decision, depth + 1)
                     return
@@ -1987,7 +1996,7 @@ class DeclCollector:
         no_decl = utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND
         decision = classify_type_ref(decl_file, decl.kind, bool(STD_IMPORTS.get(spec.address)),
                                      in_imports, in_fwd, not no_decl,
-                                     self.valid_headers, self.main_header)
+                                     self.scope, self.main_header)
         if decision is None:
             # Post-order: the decision for `decl` follows its underlying type's walk.
             stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
@@ -2005,7 +2014,7 @@ class DeclCollector:
         if debug and decision.mode is RequirementMode.DROP:
             print(f"{'  ' * depth}Skip in_imports={in_imports} in_fwd={in_fwd} no_decl={no_decl}")
         if (decision.mode is RequirementMode.FORWARD_TYPEDEF
-                and decl_file is not None and decl_file not in self.valid_headers):
+                and decl_file is not None and decl_file not in self.scope):
             # Forward typedef closure (U54): the typedef is re-declared
             # locally with a pointer, function or array type whose named
             # types (`gboolean (*GSourceFunc)(gpointer)`, `struct IRQState
@@ -2016,14 +2025,12 @@ class DeclCollector:
             # visit is the one the typedef-chain path makes and does not
             # depend on the reference site, so `seen` guards it.
             #
-            # Only typedefs outside the parsed headers are closed.  A
+            # Only typedefs outside the collector's scope are closed.  A
             # builtin (`__builtin_va_list`, no file) is forwarded but not
-            # entered, so its compiler record `__va_list_tag` is not.  A
-            # typedef in another parsed header is NOT closed: it is still
-            # forwarded alone, and the declarations it names are missing
-            # from this pxd (the walk skips that header's children and no
-            # cimport of them is emitted), so the pxd does not compile;
-            # directory mode is the same.  Open follow-up, qemu:U85.
+            # entered, so its compiler record `__va_list_tag` is not.  The
+            # scope is the main header only (D15, U88), so a typedef in
+            # another parsed header of a -r/-w run is closed like any
+            # external one (qemu:U85).
             if debug:
                 print(f"{'  ' * depth}Closure: {spec.name}")
             stack.append(Require(spec, decision, import_parent, depth))
@@ -2041,7 +2048,7 @@ class DeclCollector:
             print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
         spec = specialize(cursor)
         decision = classify_leaf(cursor_file, cursor.kind, bool(STD_IMPORTS.get(spec.address)),
-                                 self.valid_headers, self.main_header)
+                                 self.scope, self.main_header)
         if decision is not None:
             self._record(spec, decision, depth, parent)
 
@@ -2061,7 +2068,7 @@ class DeclCollector:
             print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
         decisions = classify_finish(decl_file, spec.cursor.kind, utt_file, utt_spec.cursor.kind,
                                     bool(STD_IMPORTS.get(spec.address)), hash(spec) == hash(utt_spec),
-                                    self.valid_headers, self.main_header)
+                                    self.scope, self.main_header)
         for decision in decisions:
             self._record(utt_spec if decision.underlying else spec, decision, depth, cursor)
 
