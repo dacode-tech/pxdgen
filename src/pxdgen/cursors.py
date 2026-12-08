@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import enum
 import os
+import sys
 import clang.cindex
 from . import utils
 from .constants import *
@@ -445,17 +446,35 @@ class Macro(CCursor):
       a probe, which also keeps a broken body out of the probe source;
     - a candidate that a later definition of the same name replaces:
       dropped (`redefined`), so a name is declared at most once;
-    - every other macro is a probe candidate: a probe that does not
-      compile as a static constant initializer gives `non-constant`; a
-      constant of a type with no Cython-known canonical spelling gives
-      `string` for a non-narrow string literal and `unsupported-type`
-      otherwise; the rest is emitted.
+    - a candidate whose name the namespace already declares (an enum
+      member, a function, a type; `#define X X`): dropped
+      (`redeclared`), so Cython never sees the name twice;
+    - every other macro is a probe candidate: a probe that is not a
+      constant initializer (`static const` in C, `static constexpr` in
+      C++), or that overflows (integer overflow, shift count or shift
+      overflow), gives `non-constant`; a constant of a type with no
+      Cython-known canonical spelling gives `string` for a non-narrow
+      string literal and `unsupported-type` otherwise; the rest is
+      emitted.  When the probe translation unit cannot be loaded at
+      all, every candidate is dropped as `probe-failed`.
 
     Emitted types (from the canonical type, qualifiers dropped): the C
     integer and floating types by their canonical spelling, `_Bool` as
-    `bint`, an enumeration as its underlying integer type, and a narrow
-    character array or pointer to char (a string literal) as
-    `const char*`.  Typedef names never appear.
+    `bint`, an unscoped enumeration as its underlying integer type
+    (a C++ scoped enumeration does not convert implicitly and is
+    `unsupported-type`), and a narrow character array or pointer to
+    char (a string literal) as `const char*`.  Typedef names never
+    appear.
+
+    Known properties of emitting the C body rather than a value:
+
+    - the body keeps its C meaning, precedence included: a body without
+      enclosing parentheses, `#define U 1 + 2`, makes the Cython
+      expression `U * 2` compile to C `1 + 2 * 2`, 5, as it would in C;
+    - a null pointer constant of a char pointer type, `((char *)0)`, is
+      declared `const char*` like a string; converting it to a Python
+      object dereferences NULL.  Only string literals are meant here,
+      but the probe types the expression and cannot see its value.
     """
     DROP_FUNCTION_LIKE = "function-like"
     DROP_EMPTY = "empty"
@@ -463,9 +482,13 @@ class Macro(CCursor):
     DROP_NON_CONSTANT = "non-constant"
     DROP_UNSUPPORTED_TYPE = "unsupported-type"
     DROP_REDEFINED = "redefined"
+    DROP_REDECLARED = "redeclared"
+    DROP_PROBE_FAILED = "probe-failed"
 
     _UNPROBED = object()
     _REDEFINED = object()
+    _REDECLARED = object()
+    _PROBE_FAILED = object()
 
     def __init__(self, cursor):
         super().__init__(cursor)
@@ -537,6 +560,20 @@ class Macro(CCursor):
         """
         self._probe = Macro._REDEFINED
 
+    def set_redeclared(self) -> None:
+        """
+        Mark a macro whose name the namespace already declares; it is
+        dropped as `redeclared`.
+        """
+        self._probe = Macro._REDECLARED
+
+    def set_probe_failed(self) -> None:
+        """
+        Mark a candidate whose probe translation unit could not be
+        loaded; it is dropped as `probe-failed`.
+        """
+        self._probe = Macro._PROBE_FAILED
+
     @property
     def probe_type(self) -> Optional[str]:
         """The probed canonical type spelling, for diagnostics."""
@@ -576,6 +613,8 @@ class Macro(CCursor):
         kind = ctype.kind
         if kind == clang.cindex.TypeKind.ENUM:
             decl = ctype.get_declaration()
+            if decl.is_scoped_enum():
+                return None
             return cls._SCALARS.get(decl.enum_type.get_canonical().kind)
         if kind in cls._SCALARS:
             return cls._SCALARS[kind]
@@ -599,6 +638,10 @@ class Macro(CCursor):
             return None, reason
         if self._probe is Macro._REDEFINED:
             return None, self.DROP_REDEFINED
+        if self._probe is Macro._REDECLARED:
+            return None, self.DROP_REDECLARED
+        if self._probe is Macro._PROBE_FAILED:
+            return None, self.DROP_PROBE_FAILED
         if not isinstance(self._probe, clang.cindex.Type):
             # Unprobed or not a constant initializer.
             return None, self.DROP_NON_CONSTANT
@@ -639,38 +682,65 @@ class Macro(CCursor):
 
 PROBE_PREFIX = "__pxdgen_probe_"
 
+# The probe's declaration specifier: `static const` is a constant
+# initializer only in C; C++ accepts a dynamic initializer there
+# (`static const int x = f();`), so C++ needs `constexpr`.
+_PROBE_HEAD = (
+    "#ifdef __cplusplus\n"
+    "#define __pxdgen_probe_decl static constexpr\n"
+    "#else\n"
+    "#define __pxdgen_probe_decl static const\n"
+    "#endif\n"
+)
+_PROBE_FIRST_LINE = 1 + _PROBE_HEAD.count("\n") + 1
+
+# Warnings of the main parse stay warnings (a build -Werror must not
+# reject a constant), except the ones that mean the value is not what
+# the C body says: gcc -Werror rejects these wherever the macro is used.
+# `-w` would silence the targeted -Werror= too, so it is not used.
+PROBE_ARGS = ["-Wno-error",
+              "-Werror=integer-overflow",
+              "-Werror=shift-count-overflow",
+              "-Werror=shift-overflow"]
+
+
+class ProbeError(Exception):
+    """The probe translation unit could not be parsed at all."""
+
 
 def _probe_once(main_header: str, clang_args: List[str],
                 names: List[str]) -> List[Optional[clang.cindex.Type]]:
     """
-    One probe parse: an unsaved source that includes the main header and
-    declares `static const __typeof__(NAME) __pxdgen_probe_N = NAME;` on
-    line N + 2 for each name.
+    One probe parse: an in-memory source (libclang unsaved file, never
+    written) that includes the main header and declares
+    `<decl> __typeof__(NAME) __pxdgen_probe_N = NAME;` for each name, one
+    per line, `<decl>` being `static const` in C and `static constexpr`
+    in C++.
 
     @return: per name, the canonical type of its probe VarDecl, or None
              when the declaration is missing or has an error on its line.
+    @raise ProbeError: libclang could not load the translation unit.
     """
     ext = ".cpp" if main_header.endswith((".hpp", ".hh", ".hxx", ".H")) else ".c"
     probe = os.path.join(os.path.dirname(main_header), "__pxdgen_probe__" + ext)
     include = main_header.replace("\\", "\\\\").replace('"', '\\"')
-    source = f'#include "{include}"\n' + ''.join(
-        f"static const __typeof__({n}) {PROBE_PREFIX}{i} = {n};\n"
+    source = f'#include "{include}"\n' + _PROBE_HEAD + ''.join(
+        f"__pxdgen_probe_decl __typeof__({n}) {PROBE_PREFIX}{i} = {n};\n"
         for i, n in enumerate(names))
-    # -w: the probe is a type query; a warning promoted by -Werror in the
-    # build flags must not reject a constant.
     try:
         tu = clang.cindex.Index.create().parse(
-            probe, list(clang_args) + ["-w"], unsaved_files=[(probe, source)],
+            probe, list(clang_args) + PROBE_ARGS,
+            unsaved_files=[(probe, source)],
             options=clang.cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
-    except clang.cindex.TranslationUnitLoadError:
-        return [None] * len(names)
+    except clang.cindex.TranslationUnitLoadError as e:
+        raise ProbeError(str(e)) from e
 
     bad = set()
     for d in tu.diagnostics:
         loc = d.location
         if (d.severity >= 3 and loc.file is not None and
                 loc.file.name == probe):
-            bad.add(loc.line - 2)
+            bad.add(loc.line - _PROBE_FIRST_LINE)
     result: List[Optional[clang.cindex.Type]] = [None] * len(names)
     for c in tu.cursor.get_children():
         if (c.kind != clang.cindex.CursorKind.VAR_DECL or
@@ -680,7 +750,8 @@ def _probe_once(main_header: str, clang_args: List[str],
         if loc.file is None or loc.file.name != probe:
             continue
         i = int(c.spelling[len(PROBE_PREFIX):])
-        if i < len(names) and i not in bad and loc.line - 2 == i:
+        if (i < len(names) and i not in bad and
+                loc.line - _PROBE_FIRST_LINE == i):
             result[i] = c.type.get_canonical()
     return result
 
@@ -691,28 +762,38 @@ def probe_macro_types(main_header: str, clang_args: List[str],
     The D14 type query: the canonical type of each object-like macro
     named, as libclang sees `__typeof__(NAME)` after the main header with
     the main parse's arguments, or None when `NAME` is not a valid
-    static constant initializer.  The probe is a separate translation
-    unit; the main parse, its cursors and the namespace are not touched.
+    static constant (C) or constexpr (C++) initializer.  The probe is a
+    separate translation unit; the main parse, its cursors and the
+    namespace are not touched.
 
-    A failing probe can only disturb the probes after it, so when the
-    first parse rejects any name the accepted ones are parsed again on
-    their own until a parse accepts every name it was given.
+    A failing probe can disturb the probes after it, both ways.  When the
+    first parse rejects any name, the accepted ones are parsed again on
+    their own until a parse accepts every name it was given, and each
+    rejected name is then parsed once alone; only the solo parse decides
+    a rejection.
 
     @param main_header: Absolute path of the parsed header.
     @param clang_args: The arguments of the main parse.
     @param names: Macro names, each once.
     @return: {name: canonical type or None}.
+    @raise ProbeError: a probe translation unit could not be loaded.
     """
     types: Dict[str, Optional[clang.cindex.Type]] = dict.fromkeys(names)
     pending = list(names)
+    rejected = set()
     while pending:
         got = _probe_once(main_header, clang_args, pending)
         accepted = [n for n, t in zip(pending, got) if t is not None]
         for n, t in zip(pending, got):
             types[n] = t
+            if t is None:
+                rejected.add(n)
         if len(accepted) == len(pending):
             break
         pending = accepted
+    for n in names:
+        if n in rejected:
+            types[n] = _probe_once(main_header, clang_args, [n])[0]
     return types
 
 
@@ -1216,7 +1297,11 @@ class Namespace:
         after the header, which is the one the C compiler uses wherever
         Cython names the macro.  Only the last candidate definition of the
         name is declared; the earlier ones are dropped as `redefined`, so
-        the pxd never declares a name twice.
+        the pxd never declares a name twice.  A candidate named like a
+        non-macro declaration of the namespace (an enum member, a
+        function, a type) is dropped as `redeclared` and not probed.  A
+        probe that libclang cannot load is reported once and its
+        candidates are dropped as `probe-failed`.
         """
         if self._macros_probed:
             return
@@ -1230,14 +1315,38 @@ class Namespace:
                 candidates.append(macro)
         if not candidates:
             return
-        last = {m.cursor.spelling: m for m in candidates}
-        types = probe_macro_types(self.main_header, self.clang_args, list(last))
+        declared = set()
+        for c in self.children.keys():
+            if c.kind == clang.cindex.CursorKind.MACRO_DEFINITION:
+                continue
+            declared.add(c.spelling)
+            if c.kind == clang.cindex.CursorKind.ENUM_DECL:
+                declared.update(e.spelling for e in c.get_children()
+                                if e.kind == clang.cindex.CursorKind.ENUM_CONSTANT_DECL)
+        last = {}
+        for m in candidates:
+            name = m.cursor.spelling
+            if name in declared:
+                m.set_redeclared()
+            else:
+                last[name] = m
+        types = None
+        if last:
+            try:
+                types = probe_macro_types(self.main_header, self.clang_args, list(last))
+            except ProbeError as e:
+                print(f"[PxdGen] warning: macro type probe failed for "
+                      f"{self.main_header}: {e}", file=sys.stderr)
         for macro in candidates:
             name = macro.cursor.spelling
-            if last[name] is macro:
-                macro.set_probe(types[name])
-            else:
+            if name in declared:
+                continue
+            if last[name] is not macro:
                 macro.set_redefined()
+            elif types is None:
+                macro.set_probe_failed()
+            else:
+                macro.set_probe(types[name])
 
     def _macro_drop_reason(self, cursor: clang.cindex.Cursor) -> Optional[str]:
         self._probe_macros()

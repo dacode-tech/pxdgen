@@ -2,10 +2,11 @@
 Tests for -f defines macro emission (D14, qemu:U83): an object-like
 macro that is a valid constant expression becomes a typed declaration
 without an initializer, `const <canonical C type> NAME`, the type read
-from a `__typeof__(NAME)` probe; function-like, empty, non-constant,
-non-narrow string, unsupported-type and redefined macros are dropped,
-and each drop is reported once as a warning on stderr, without -v, while
-a run with -o keeps stdout empty.
+from a `__typeof__(NAME)` probe (`static const` in C, `static
+constexpr` in C++); function-like, empty, non-constant (overflowing
+included), non-narrow string, unsupported-type, redefined, redeclared
+and probe-failed macros are dropped, and each drop is reported once as
+a warning on stderr, without -v, while a run with -o keeps stdout empty.
 
 Run from anywhere: python tests/test_macros.py (or tests/run_tests.py,
 which also runs these).
@@ -18,9 +19,12 @@ import sysconfig
 import tempfile
 import unittest
 
-from _harness import FIXTURES_DIR
+from contextlib import redirect_stderr
+from io import StringIO
 from unittest import mock
 
+from _harness import FIXTURES_DIR
+from _pxdgen import PxdGen, parse_args
 from pxdgen import cursors
 from pxdgen.cursors import Macro
 from test_clang_args import generate, read_tree, run_cli
@@ -30,6 +34,7 @@ __all__ = ["MacroEmission"]
 MACRO_DIR = os.path.join(FIXTURES_DIR, "macros")
 MIXED = os.path.join(MACRO_DIR, "mixed.h")
 TYPES = os.path.join(MACRO_DIR, "types.h")
+CXX = os.path.join(MACRO_DIR, "cxx.hpp")
 FNONLY = os.path.join(MACRO_DIR, "fnonly.h")
 
 MIXED_DEFINES = """
@@ -102,7 +107,7 @@ cdef extern from "types.h":
     const char* T_STR_PTR
     const char* T_STR_CAT
     const unsigned int T_AFTER
-    const int T_OVERFLOW
+    const int T_SIGN_BIT
     const unsigned long long T_REDEF
     cdef enum t_color:
         T_RED = 0
@@ -112,6 +117,24 @@ cdef extern from "types.h":
     extern int t_var
     int t_fn()
     int types_dummy()
+
+
+"""
+
+CXX_DEFINES = """
+cdef extern from "cxx.hpp":
+    const int CXX_CONSTEXPR
+    const unsigned int CXX_PLAIN
+    const char* CXX_STR
+    const char* CXX_STR_PTR
+    const unsigned int CXX_BIT
+    const unsigned long CXX_CAST
+    int cxx_dyn()
+    int cxx_const()
+    cdef enum CxxScoped:
+        ONE = 1
+    cdef enum CxxPlain:
+        CXX_TWO = 2
 
 
 """
@@ -154,25 +177,37 @@ MIXED_DROPPED = [
 ]
 
 TYPES_DROPPED = [
-    ("TYPES_H", "empty", 5),
-    ("T_WIDE", "string", 20),
-    ("T_U32", "string", 21),
-    ("T_NULL", "unsupported-type", 22),
-    ("T_ADDR", "unsupported-type", 23),
-    ("T_INT128", "unsupported-type", 24),
-    ("T_VAR", "non-constant", 25),
-    ("T_FN", "non-constant", 26),
-    ("T_TYPE", "non-constant", 27),
-    ("T_STRUCT", "non-constant", 28),
-    ("T_STATIC", "non-constant", 29),
-    ("T_TYPEDEF", "non-constant", 30),
-    ("T_DECL", "non-constant", 31),
-    ("T_COMMA", "non-constant", 32),
-    ("T_UNDECLARED", "non-constant", 33),
-    ("T_STMT", "non-constant", 34),
-    ("T_BRACKET", "non-constant", 35),
-    ("T_REDEF", "redefined", 38),
-    ("T_GONE", "non-constant", 41),
+    ("TYPES_H", "empty", 8),
+    ("T_WIDE", "string", 23),
+    ("T_U32", "string", 24),
+    ("T_NULL", "unsupported-type", 25),
+    ("T_ADDR", "unsupported-type", 26),
+    ("T_INT128", "unsupported-type", 27),
+    ("T_VAR", "non-constant", 28),
+    ("T_FN", "non-constant", 29),
+    ("T_TYPE", "non-constant", 30),
+    ("T_STRUCT", "non-constant", 31),
+    ("T_STATIC", "non-constant", 32),
+    ("T_TYPEDEF", "non-constant", 33),
+    ("T_DECL", "non-constant", 34),
+    ("T_COMMA", "non-constant", 35),
+    ("T_UNDECLARED", "non-constant", 36),
+    ("T_STMT", "non-constant", 37),
+    ("T_BRACKET", "non-constant", 38),
+    ("T_POISON", "non-constant", 39),
+    ("T_OVERFLOW", "non-constant", 41),
+    ("T_SHIFT_COUNT", "non-constant", 42),
+    ("T_SHIFT_OVERFLOW", "non-constant", 43),
+    ("T_RED", "redeclared", 45),
+    ("T_REDEF", "redefined", 46),
+    ("T_GONE", "non-constant", 49),
+]
+
+CXX_DROPPED = [
+    ("CXX_HPP", "empty", 5),
+    ("CXX_DYN", "non-constant", 10),
+    ("CXX_SCOPED", "unsupported-type", 12),
+    ("CXX_OVERFLOW", "non-constant", 18),
 ]
 
 FNONLY_DROPPED = [
@@ -183,10 +218,10 @@ FNONLY_DROPPED = [
 
 
 class MacroEmission(unittest.TestCase):
-    def run_case(self, header, *extra, relpath=MACRO_DIR):
+    def run_case(self, header, *extra, relpath=MACRO_DIR, language="c"):
         out = tempfile.mkdtemp(prefix="pxdgen-macros-")
         try:
-            proc = run_cli(["-x", "c", "-p", relpath, "-o", out]
+            proc = run_cli(["-x", language, "-p", relpath, "-o", out]
                            + list(extra) + [header])
             return proc, read_tree(out)
         finally:
@@ -231,17 +266,22 @@ class MacroEmission(unittest.TestCase):
         self.assertEqual(self.dropped_lines(proc.stderr),
                          report(MIXED, MIXED_DROPPED))
 
-    def compile_constants(self, header, defines, *extra):
+    def compile_constants(self, header, defines, *extra, cplus=False):
         """
         Cythonize a stub that reads every declared constant of `header`
-        through a cimport and, when a C compiler is available, compile the
-        C output against the header: the declaration has no initializer,
-        so the C compiler evaluates each macro body.
+        through a cimport, then compile the C (C++) output against the
+        header: the declaration has no initializer, so the compiler
+        evaluates each macro body.  Skipped without a compiler.
         """
+        names = ("c++", "g++") if cplus else ("cc", "gcc")
+        cc = next(filter(None, map(shutil.which, names)), None)
+        if not cc:
+            self.skipTest(f"no {' or '.join(names)} on PATH")
         out = tempfile.mkdtemp(prefix="pxdgen-macros-cy-")
         try:
-            proc = run_cli(["-x", "c", "-p", MACRO_DIR, "-o", out, "-j", "1",
-                            "-f", "defines"] + list(extra) + [header])
+            proc = run_cli(["-x", "c++" if cplus else "c", "-p", MACRO_DIR,
+                            "-o", out, "-j", "1", "-f", "defines"]
+                           + list(extra) + [header])
             self.assert_clean(proc)
             module = os.path.splitext(os.path.basename(header))[0]
             names = [line.split()[-1] for line in defines.splitlines()
@@ -252,16 +292,16 @@ class MacroEmission(unittest.TestCase):
                 f.write(f"# cython: language_level=3\ncimport {module} as m\n")
                 for name in names:
                     f.write(f"print(m.{name})\n")
-            cy = subprocess.run([sys.executable, "-m", "cython", "-3", "-I", out, pyx],
+            target = pyx[:-len(".pyx")] + (".cpp" if cplus else ".c")
+            cy = subprocess.run([sys.executable, "-m", "cython", "-3", "-I", out]
+                                + (["--cplus"] if cplus else [])
+                                + ["-o", target, pyx],
                                 capture_output=True, text=True, timeout=300)
             self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
-            cc = shutil.which("cc") or shutil.which("gcc")
-            if cc:
-                c = subprocess.run([cc, "-fsyntax-only", "-I", MACRO_DIR,
-                                    "-I", sysconfig.get_paths()["include"],
-                                    pyx[:-len(".pyx")] + ".c"],
-                                   capture_output=True, text=True, timeout=300)
-                self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+            c = subprocess.run([cc, "-fsyntax-only", "-I", MACRO_DIR,
+                                "-I", sysconfig.get_paths()["include"], target],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
         finally:
             shutil.rmtree(out)
 
@@ -276,8 +316,10 @@ class MacroEmission(unittest.TestCase):
         # Char/short/_Bool/enum/long double types, string pointers and
         # concatenations are declared; pointers, __int128, wide strings,
         # type names, statements, declarations, variables, functions,
-        # undeclared names and #undef'd macros are not.  --clang-arg=-Werror
-        # must not reject T_OVERFLOW: the probe runs with -w.
+        # undeclared names, #undef'd macros, overflowing bodies and names the
+        # header already declares are not.  --clang-arg=-Werror must not
+        # reject a constant that only warns (T_SIGN_BIT): the probe adds
+        # -Wno-error before its targeted -Werror= flags.
         proc, files = self.run_case(TYPES, "-j", "1", "-f", "defines",
                                     "--clang-arg=-Werror")
         self.assert_clean(proc)
@@ -334,7 +376,8 @@ class MacroEmission(unittest.TestCase):
 
     def test_probe_reparses_after_a_failure(self):
         # A rejected probe may disturb the probes after it, so the accepted
-        # names are parsed again on their own.
+        # names are parsed again on their own, and each rejected name is
+        # parsed once alone.
         seen = []
         real = cursors._probe_once
 
@@ -346,11 +389,72 @@ class MacroEmission(unittest.TestCase):
             types = cursors.probe_macro_types(
                 TYPES, ["-x", "c"], ["T_DECL", "T_STATIC", "T_AFTER", "T_STR_CAT"])
         self.assertEqual(seen, [["T_DECL", "T_STATIC", "T_AFTER", "T_STR_CAT"],
-                                ["T_AFTER", "T_STR_CAT"]])
+                                ["T_AFTER", "T_STR_CAT"],
+                                ["T_DECL"], ["T_STATIC"]])
         self.assertIsNone(types["T_DECL"])
         self.assertIsNone(types["T_STATIC"])
         self.assertEqual(types["T_AFTER"].spelling, "const unsigned int")
         self.assertEqual(Macro.cython_type(types["T_STR_CAT"]), "char*")
+
+    def test_probe_disturbed_by_poison_recovers(self):
+        # T_POISON poisons the probe's own declaration macro, so every probe
+        # line after it fails in the shared parse; the solo parse of each
+        # rejected name restores the valid ones.
+        seen = []
+        real = cursors._probe_once
+
+        def counting(main_header, clang_args, names):
+            got = real(main_header, clang_args, names)
+            seen.append((list(names), [t is not None for t in got]))
+            return got
+
+        with mock.patch.object(cursors, "_probe_once", counting):
+            types = cursors.probe_macro_types(
+                TYPES, ["-x", "c"], ["T_POISON", "T_AFTER", "T_BOOL"])
+        self.assertEqual(seen[0], (["T_POISON", "T_AFTER", "T_BOOL"],
+                                   [False, False, False]))
+        self.assertIsNone(types["T_POISON"])
+        self.assertEqual(types["T_AFTER"].spelling, "const unsigned int")
+        self.assertEqual(Macro.cython_type(types["T_BOOL"]), "bint")
+
+    def test_probe_load_failure_reported(self):
+        # A probe libclang cannot load is reported once; its candidates are
+        # dropped as probe-failed, never silently.
+        def broken(main_header, clang_args, names):
+            raise cursors.ProbeError("boom")
+
+        err = StringIO()
+        with mock.patch.object(cursors, "_probe_once", broken), \
+                redirect_stderr(err):
+            out = tempfile.mkdtemp(prefix="pxdgen-macros-")
+            try:
+                PxdGen(parse_args(["-x", "c", "-p", MACRO_DIR, "-f", "defines",
+                                   "-j", "1", "-o", out, MIXED])).run()
+                files = read_tree(out)
+            finally:
+                shutil.rmtree(out)
+        self.assertNotIn("const ", files["mixed.pxd"])
+        lines = err.getvalue().splitlines()
+        self.assertEqual(len([l for l in lines if "macro type probe failed" in l
+                              and "boom" in l]), 1)
+        self.assertIn(f"[PxdGen] warning: dropped macro M_INT (probe-failed) "
+                      f"at {MIXED}:6", lines)
+        self.assertIn(f"[PxdGen] warning: dropped macro M_FN (function-like) "
+                      f"at {MIXED}:14", lines)
+
+    def test_cplusplus_constexpr_probe(self):
+        # C++: `static const` would accept the dynamic CXX_DYN; the
+        # constexpr probe rejects it, keeps constexpr calls, strings and
+        # casts, and a scoped enumeration has no implicit integer type.
+        proc, files = self.run_case(CXX, "-j", "1", "-f", "defines",
+                                    language="c++")
+        self.assert_clean(proc)
+        self.assertEqual(files, {"cxx.pxd": CXX_DEFINES})
+        self.assertEqual(self.dropped_lines(proc.stderr),
+                         report(CXX, CXX_DROPPED))
+
+    def test_cplusplus_constants_compile(self):
+        self.compile_constants(CXX, CXX_DEFINES, cplus=True)
 
     def test_skipped_file_reports_nothing(self):
         # No module path (the header is outside -p/-P): the namespace is

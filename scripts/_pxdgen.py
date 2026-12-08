@@ -328,10 +328,9 @@ class PxdGen:
 
             # -f defines: macros without a typed constant declaration
             # (D14) are not emitted. Report each one as a warning on
-            # stderr, independent
-            # of -v, only for a namespace that is written (a skipped file
-            # reports none). Plain text, one fixed prefix, so the line is
-            # stable for grep whatever the terminal.
+            # stderr, independent of -v, only for a namespace that is
+            # written (a skipped file reports none). Plain text, one fixed
+            # prefix, so the line is stable for grep whatever the terminal.
             for macro, reason, mfile, mline in pxspace.dropped_macros:
                 print(f"[PxdGen] warning: dropped macro {macro} ({reason}) "
                       f"at {mfile}:{mline}", file=sys.stderr)
