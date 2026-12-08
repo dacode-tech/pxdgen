@@ -1586,6 +1586,7 @@ MAIN_DECLARATOR_KINDS = (
     clang.cindex.CursorKind.PARM_DECL,
     clang.cindex.CursorKind.FUNCTION_DECL,
     clang.cindex.CursorKind.FIELD_DECL,
+    clang.cindex.CursorKind.VAR_DECL,
 )
 
 
@@ -1605,17 +1606,25 @@ def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
     leaf's import; a record declared in the parsed headers keeps the leaf
     rule (Forward_Decl 3, Imported 3).
 
-    `main_declarator`: the reference is the type of a declarator the main
-    header renders, a function parameter (`void g(struct Ext *e);`, U87), a
-    function result (`struct Ext *get(void);`) or a struct field
-    (`struct H { struct Ext *f; };`, U90).  The three are one shape: the
-    record is declared only outside the parsed headers, the leaf rule takes
-    no decision there, and the rendered declarator would name an undeclared
-    type.  libclang gives each the same TYPE_REF, parented by the PARM_DECL,
-    FUNCTION_DECL or FIELD_DECL, so only the parent kind differs.  A
-    reference by a main-header typedef (`typedef struct Foo Bar;`, U84) is
-    not a main declarator: the typedef is a renaming whose record keeps its
-    own rule, and it keeps returning None.
+    `main_declarator`: the reference is parented by a declarator kind in
+    MAIN_DECLARATOR_KINDS: a function parameter (`void g(struct Ext *e);`,
+    U87), a function result (`struct Ext *get(void);`), a struct field
+    (`struct H { struct Ext *f; };`) or a variable (`extern struct Ext
+    *v;`, U90).  The four are one shape: the record is declared only
+    outside the parsed headers, the leaf rule takes no decision there, and
+    the rendered declarator would name an undeclared type.  libclang gives
+    each the same TYPE_REF, parented by the PARM_DECL, FUNCTION_DECL,
+    FIELD_DECL or VAR_DECL, so only the parent kind differs.
+
+    What is admitted, exactly: a reference outside the parsed headers is
+    admitted for any parent kind (as for a typedef's declarator), and a
+    reference inside the parsed headers only when it is in the main header
+    and `main_declarator` holds.  The first case also covers a declarator
+    the main header renders from text it includes (a field from a header
+    `#include`d inside a main-header struct body).  A reference by a
+    main-header typedef (`typedef struct Foo Bar;`, U84) is not a main
+    declarator: the typedef is a renaming whose record keeps its own rule,
+    and it keeps returning None.
     """
     if ref_file is None or kind not in ANON_KINDS:
         return None
@@ -1916,8 +1925,8 @@ class DeclCollector:
                     and parent_kind in TYPEDEF_KINDS + MAIN_DECLARATOR_KINDS):
                 # Forward typedef closure: a record named in the declarator
                 # of a typedef outside the parsed headers; or named by a
-                # main-header parameter (U87), function result or struct
-                # field (U90).
+                # main-header parameter (U87), function result, struct
+                # field or variable (U90).
                 spec = specialize(referenced)
                 decision = classify_declarator_record(
                     cursor_file, self._get_file_location(referenced), referenced.kind,

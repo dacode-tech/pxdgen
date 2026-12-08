@@ -287,6 +287,36 @@ class ClassifyFixtures(unittest.TestCase):
                          [(M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "Fld"),
                           (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
 
+    def test_var_record(self):
+        # U90: a main-header variable naming a record with no definition,
+        # declared only outside the parsed headers, is the U87 parameter
+        # shape: before VAR_DECL was admitted VUndef was undeclared in file
+        # mode.  The record is forwarded once (Forward_Decl 0.7), the repeat
+        # (an array variable) is a DROP; the libc-named lconv keeps its
+        # import.
+        got = Collected("var_record")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "VUndef"),
+                          (M.DROP, "Skip in_imports", K.STRUCT_DECL, "VUndef"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+        self.assertEqual(got.stdout.getvalue(), "")
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("main.h", False)))
+        self.assertEqual(text, 'from libc.locale cimport lconv as lconv\n'
+                               'cdef extern from "main.h":\n'
+                               '    ctypedef struct VUndef:\n'
+                               '        pass\n'
+                               '    extern VUndef* gvar\n'
+                               '    extern VUndef* gvar_again[2]\n'
+                               '    extern lconv* gstd')
+
+    def test_var_record_parsed(self):
+        # U90, directory mode at this commit: other.h is a parsed header, so
+        # the record keeps its leaf rule (Imported 3), as for a parameter.
+        got = Collected("var_record", valid_extra=["other.h"])
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "VUndef"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+
     def test_parameter_record_rename_unchanged(self):
         # U87 leaves the U84 shape alone: a main-header renaming typedef of
         # an undefined external record is no parameter, so Ext is still not
@@ -541,8 +571,8 @@ class ClassifyPure(unittest.TestCase):
         self.assertIsNone(f(ref_file="/h/valid.h"))
         self.assertIsNone(f(ref_file=None))
         # U87/U90: a main-header declarator (parameter, function result,
-        # struct field) is the one parsed reference accepted; one in another
-        # parsed header is not.
+        # struct field, variable) is the one parsed reference accepted; one
+        # in another parsed header is not.
         self.assertEqual(f(ref_file=self.MAIN, main_decl=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
         self.assertEqual(f(ref_file=self.MAIN, main_decl=True, in_imp=True), (M.DROP, "Skip 3"))
         self.assertIsNone(f(ref_file="/h/valid.h", main_decl=True))
