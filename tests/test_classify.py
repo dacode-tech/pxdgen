@@ -228,6 +228,65 @@ class ClassifyFixtures(unittest.TestCase):
                           (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
         self.assertEqual([t.name for t in got.space.forward_declarations], ["Local", "Ext"])
 
+    def test_result_record(self):
+        # U90: a main-header function result naming a record with no
+        # definition, declared only outside the parsed headers, is the U87
+        # parameter shape: before U90 Ret was undeclared in file mode.  The
+        # record is forwarded once (Forward_Decl 0.7), the repeat is a DROP;
+        # the libc-named lconv keeps its import.
+        got = Collected("result_record")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Ret"),
+                          (M.DROP, "Skip in_imports", K.STRUCT_DECL, "Ret"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+        self.assertEqual(got.stdout.getvalue(), "")
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("main.h", False)))
+        self.assertEqual(text, 'from libc.locale cimport lconv as lconv\n'
+                               'cdef extern from "main.h":\n'
+                               '    ctypedef struct Ret:\n'
+                               '        pass\n'
+                               '    Ret* get_ret()\n'
+                               '    Ret* get_ret_again(int)\n'
+                               '    lconv* get_std()')
+
+    def test_result_record_parsed(self):
+        # U90, directory mode at this commit: other.h is a parsed header, so
+        # the record keeps its leaf rule (Imported 3), as for a parameter.
+        got = Collected("result_record", valid_extra=["other.h"])
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "Ret"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+
+    def test_field_record(self):
+        # U90: a main-header struct field naming a record with no
+        # definition, declared only outside the parsed headers, is the U87
+        # parameter shape: before U90 Fld was undeclared in file mode.  The
+        # record is forwarded once (Forward_Decl 0.7), the repeat (an array
+        # field) is a DROP; the libc-named lconv keeps its import.
+        got = Collected("field_record")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Fld"),
+                          (M.DROP, "Skip in_imports", K.STRUCT_DECL, "Fld"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+        self.assertEqual(got.stdout.getvalue(), "")
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("main.h", False)))
+        self.assertEqual(text, 'from libc.locale cimport lconv as lconv\n'
+                               'cdef extern from "main.h":\n'
+                               '    ctypedef struct Fld:\n'
+                               '        pass\n'
+                               '    ctypedef struct Holder:\n'
+                               '        Fld* f\n'
+                               '        Fld* g[2]\n'
+                               '        lconv* c')
+
+    def test_field_record_parsed(self):
+        # U90, directory mode at this commit: other.h is a parsed header, so
+        # the record keeps its leaf rule (Imported 3), as for a parameter.
+        got = Collected("field_record", valid_extra=["other.h"])
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "Fld"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+
     def test_parameter_record_rename_unchanged(self):
         # U87 leaves the U84 shape alone: a main-header renaming typedef of
         # an undefined external record is no parameter, so Ext is still not
@@ -468,34 +527,35 @@ class ClassifyPure(unittest.TestCase):
 
     def test_declarator_record(self):
         def f(ref_file="/x/t.h", file="/x/o.h", kind=K.STRUCT_DECL, named=True, std=False, in_imp=False,
-              param=False):
+              main_decl=False):
             return self.ml(cursors.classify_declarator_record(ref_file, file, kind, named, std, in_imp,
-                                                              param, self.VALID, self.MAIN))
+                                                              main_decl, self.VALID, self.MAIN))
         self.assertEqual(f(), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
         self.assertEqual(f(kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
         self.assertEqual(f(in_imp=True), (M.DROP, "Skip 3"))
-        self.assertEqual(f(param=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
+        self.assertEqual(f(main_decl=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
         # The reference: inside a parsed header (a main-header typedef, the
         # U84 shape, unchanged by U87) or with no file (a builtin's
         # declarator).
         self.assertIsNone(f(ref_file=self.MAIN))
         self.assertIsNone(f(ref_file="/h/valid.h"))
         self.assertIsNone(f(ref_file=None))
-        # U87: a main-header parameter is the one parsed reference accepted;
-        # a parameter in another parsed header is not.
-        self.assertEqual(f(ref_file=self.MAIN, param=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
-        self.assertEqual(f(ref_file=self.MAIN, param=True, in_imp=True), (M.DROP, "Skip 3"))
-        self.assertIsNone(f(ref_file="/h/valid.h", param=True))
-        self.assertIsNone(f(ref_file=None, param=True))
+        # U87/U90: a main-header declarator (parameter, function result,
+        # struct field) is the one parsed reference accepted; one in another
+        # parsed header is not.
+        self.assertEqual(f(ref_file=self.MAIN, main_decl=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
+        self.assertEqual(f(ref_file=self.MAIN, main_decl=True, in_imp=True), (M.DROP, "Skip 3"))
+        self.assertIsNone(f(ref_file="/h/valid.h", main_decl=True))
+        self.assertIsNone(f(ref_file=None, main_decl=True))
         # ... and the record guards still hold for it: a parsed record keeps
         # its leaf rule (Imported 3 in directory mode, Forward_Decl 3 in the
         # main header); builtin, anonymous, standard records are unchanged.
-        self.assertIsNone(f(ref_file=self.MAIN, param=True, file="/h/valid.h"))
-        self.assertIsNone(f(ref_file=self.MAIN, param=True, file=self.MAIN))
-        self.assertIsNone(f(ref_file=self.MAIN, param=True, file=None))
-        self.assertIsNone(f(ref_file=self.MAIN, param=True, named=False))
-        self.assertIsNone(f(ref_file=self.MAIN, param=True, std=True))
-        self.assertIsNone(f(ref_file=self.MAIN, param=True, kind=K.TYPEDEF_DECL))
+        self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, file="/h/valid.h"))
+        self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, file=self.MAIN))
+        self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, file=None))
+        self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, named=False))
+        self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, std=True))
+        self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, kind=K.TYPEDEF_DECL))
         # The record: builtin (no file), anonymous, standard, parsed.
         self.assertIsNone(f(file=None))
         self.assertIsNone(f(named=False))
