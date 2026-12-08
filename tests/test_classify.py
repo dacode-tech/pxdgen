@@ -139,8 +139,9 @@ class ClassifyFixtures(unittest.TestCase):
         # U88 (D15): the collector's scope is the main header only, so def.h
         # is external as in file mode: the definition is forwarded opaque
         # (Forward_Decl 0, still the definition, not the fwd.h forward) and
-        # the self-named typedef is Forward_Decl 2.  Skip 2 and Imported 2
-        # are unreachable here; U89 retires them.
+        # the self-named typedef is Forward_Decl 2.  The sibling Skip 2 and
+        # Imported 2 no longer exist (U89 removed the Imported 2 branch;
+        # Skip 2 is main-header only, test_skip_2_main).
         got = Collected("f1_valid_def", valid_extra=["def.h"])
         self.assertEqual([(r[0], r[1], r[2], r[3]) for r in got.requirements],
                          [(M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "S"),
@@ -229,7 +230,7 @@ class ClassifyFixtures(unittest.TestCase):
         # record kept its leaf rule there (Imported 3).  U88 (D15): the
         # collector's scope is the main header only, so other.h is external
         # and the record is forwarded as in file mode (Forward_Decl 0.7, the
-        # repeat a DROP); U89 retires the sibling Imported 3.
+        # repeat a DROP); U89 removed the sibling Imported 3 branch.
         got = Collected("param_record", valid_extra=["other.h"])
         self.assertEqual(got.requirements,
                          [(M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Local"),
@@ -265,7 +266,7 @@ class ClassifyFixtures(unittest.TestCase):
         # record kept its leaf rule there (Imported 3), as for a parameter.
         # U88 (D15): the collector's scope is the main header only, so the
         # record is forwarded as in file mode (Forward_Decl 0.7, the repeat
-        # a DROP); U89 retires the sibling Imported 3.
+        # a DROP); U89 removed the sibling Imported 3 branch.
         got = Collected("result_record", valid_extra=["other.h"])
         self.assertEqual(got.requirements,
                          [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Ret"),
@@ -300,7 +301,7 @@ class ClassifyFixtures(unittest.TestCase):
         # record kept its leaf rule there (Imported 3), as for a parameter.
         # U88 (D15): the collector's scope is the main header only, so the
         # record is forwarded as in file mode (Forward_Decl 0.7, the repeat
-        # a DROP); U89 retires the sibling Imported 3.
+        # a DROP); U89 removed the sibling Imported 3 branch.
         got = Collected("field_record", valid_extra=["other.h"])
         self.assertEqual(got.requirements,
                          [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Fld"),
@@ -335,7 +336,7 @@ class ClassifyFixtures(unittest.TestCase):
         # record kept its leaf rule there (Imported 3), as for a parameter.
         # U88 (D15): the collector's scope is the main header only, so the
         # record is forwarded as in file mode (Forward_Decl 0.7, the repeat
-        # a DROP); U89 retires the sibling Imported 3.
+        # a DROP); U89 removed the sibling Imported 3 branch.
         got = Collected("var_record", valid_extra=["other.h"])
         self.assertEqual(got.requirements,
                          [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "VUndef"),
@@ -404,7 +405,7 @@ class ClassifyFixtures(unittest.TestCase):
         # collector's scope is the main header only, so other.h is external
         # and the records are forwarded as in file mode: Foo, PT and FR by
         # the opaque typedef rule (Forward_Decl 0.5), FP by the declarator
-        # rule (Forward_Decl 0.7); U89 retires the sibling Imported 3.
+        # rule (Forward_Decl 0.7); U89 removed the sibling Imported 3 branch.
         got = Collected("rename_typedef", valid_extra=["other.h"])
         self.assertEqual(got.requirements,
                          [(M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Local"),
@@ -529,9 +530,10 @@ class ClassifyFixtures(unittest.TestCase):
         # Before U88 types.h, a parsed header, gave Imported 2 for the
         # underlying typedef S_t (not for W).  U88 (D15): the collector's
         # scope is the main header only, so types.h is external and the
-        # chain is forwarded as in file mode (S, S_t as 2.2, W as 2).  The
-        # sibling Imported 2 is unreachable through the collector; U89
-        # retires it.
+        # chain is forwarded as in file mode (S, S_t as 2.2, W as 2).  U89
+        # removed the sibling Imported 2 branch from classify_finish (only
+        # the std one, test_imported_2_std, remains); this stays as the
+        # directory-mode regression.
         got = Collected("imp2_fwd", valid_extra=["types.h"])
         self.assertNotIn((M.FORWARD_TYPEDEF, "Imported 2"), got.decisions)
         self.assertEqual(got.requirements,
@@ -544,7 +546,9 @@ class ClassifyFixtures(unittest.TestCase):
         # Before U88 other.h, a parsed header, gave Imported 3 for Opaque.
         # U88 (D15): the collector's scope is the main header only, so the
         # undefined record is forwarded as in file mode (Forward_Decl 0.7,
-        # the U87 parameter rule); U89 retires the sibling Imported 3.
+        # the U87 parameter rule).  U89 removed the sibling Imported 3
+        # branch from classify_leaf (only the std one, test_imported_3_std,
+        # remains); this stays as the directory-mode regression.
         got = Collected("imp3", valid_extra=["other.h"])
         self.assertNotIn((M.FORWARD_OPAQUE, "Imported 3"), got.decisions)
         self.assertEqual(got.requirements,
@@ -562,9 +566,10 @@ class ClassifyFixtures(unittest.TestCase):
     def test_import_1_5_forward(self):
         # Before U88 other.h, a parsed header, gave Import 1.5 for Ext.
         # U88 (D15): the collector's scope is the main header only, so the
-        # record is forwarded as in file mode (Forward_Decl 1.5); U89
-        # retires the sibling Import 1.5 (the std one, test_import_1_5_std,
-        # stays reachable).
+        # record is forwarded as in file mode (Forward_Decl 1.5).  U89
+        # removed the sibling Import 1.5 branch from classify_type_ref (the
+        # std one, test_import_1_5_std, remains); this stays as the
+        # directory-mode regression.
         got = Collected("fd15", valid_extra=["other.h"])
         self.assertNotIn((M.FORWARD_OPAQUE, "Import 1.5"), got.decisions)
         self.assertEqual(got.requirements,
@@ -580,14 +585,25 @@ class ClassifyFixtures(unittest.TestCase):
     def test_skip_2(self):
         # Before U88 types.h, a parsed header, gave Skip 2 for S.  U88 (D15):
         # the collector's scope is the main header only, so S is forwarded
-        # as in file mode (Forward_Decl 0, T as Forward_Decl 2); U89 retires
-        # Skip 2, now unreachable through the collector.
+        # as in file mode (Forward_Decl 0, T as Forward_Decl 2).  U89 keeps
+        # Skip 2, which a main-header record still reaches
+        # (test_skip_2_main); this stays as the directory-mode regression.
         got = Collected("skip2", valid_extra=["types.h"])
         self.assertNotIn((M.DROP, "Skip 2"), got.decisions)
         self.assertEqual(got.requirements,
                          [(M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "S"),
                           (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "T")])
         self.assertEqual(got.requirements, Collected("skip2").requirements)
+
+    def test_skip_2_main(self):
+        # U89: Skip 2 under the main-only scope.  N::T0 is a main-header
+        # typedef no root of the C namespace reaches; the walk visits it
+        # from U (through N::T) and its child is the record S it defines.
+        # S is declared by the main header, so it is dropped, not forwarded
+        # (Forward_Decl 0 would declare a main-header record opaque).
+        got = Collected("skip2_main", language="c++")
+        self.check(got, M.DROP, "Skip 2", K.STRUCT_DECL, "S")
+        self.assertNotIn("S", [t.name for t in got.space.forward_declarations])
 
     def test_skip_3(self):
         got = Collected("skip3")
@@ -633,8 +649,8 @@ class ClassifyFixtures(unittest.TestCase):
         # as in file mode: E is forwarded (Forward_Decl 0, the typedef
         # Forward_Decl 2) and the second use is dropped by the type-ref
         # rule itself (the seam's Skip in_imports).  The Finish path is
-        # unreachable here; U89 retires Imported 2.  _record's own guard
-        # (the seam deciding a forward twice) is checked below on
+        # unreachable here; U89 removed the sibling Imported 2.  _record's
+        # own guard (the seam deciding a forward twice) is checked below on
         # param_record, where the seam takes Forward_Decl 0.7 twice.
         got = Collected("seen_type_ref_typedef", valid_extra=["other.h"])
         reqs = got.requirements
@@ -660,6 +676,9 @@ class ClassifyPure(unittest.TestCase):
 
     MAIN = "/h/main.h"
     VALID = frozenset({"/h/main.h", "/h/valid.h"})
+    # The scope the collector passes since U88 (D15): the main header only.
+    # The functions whose sibling rule U89 removed are checked against it.
+    SCOPE = frozenset({"/h/main.h"})
 
     def ml(self, c):
         return None if c is None else (c.mode, c.label)
@@ -673,9 +692,16 @@ class ClassifyPure(unittest.TestCase):
 
     def test_typedef_record(self):
         f = cursors.classify_typedef_record
-        self.assertEqual(self.ml(f("/h/valid.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 2"))
-        self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, False, self.VALID)), (M.FORWARD_OPAQUE, "Forward_Decl 0"))
-        self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 3"))
+        # U89: Skip 2 is the main-header record (test_skip_2_main), checked
+        # under the collector's scope; it was the sibling valid.h record
+        # under VALID, which the collector no longer passes.  A sibling is
+        # now external: Forward_Decl 0, or Skip 3 once imported.
+        self.assertEqual(self.ml(f(self.MAIN, K.STRUCT_DECL, False, self.SCOPE)), (M.DROP, "Skip 2"))
+        self.assertEqual(self.ml(f(self.MAIN, K.STRUCT_DECL, True, self.SCOPE)), (M.DROP, "Skip 2"))
+        self.assertEqual(self.ml(f("/h/valid.h", K.STRUCT_DECL, False, self.SCOPE)),
+                         (M.FORWARD_OPAQUE, "Forward_Decl 0"))
+        self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, False, self.SCOPE)), (M.FORWARD_OPAQUE, "Forward_Decl 0"))
+        self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, True, self.SCOPE)), (M.DROP, "Skip 3"))
 
     def test_opaque_typedef_record(self):
         def f(file="/x/o.h", kind=K.STRUCT_DECL, self_named=True, main_td=False, std=False, in_imp=False):
@@ -728,8 +754,9 @@ class ClassifyPure(unittest.TestCase):
         self.assertIsNone(f(ref_file="/h/valid.h", main_decl=True))
         self.assertIsNone(f(ref_file=None, main_decl=True))
         # ... and the record guards still hold for it: a parsed record keeps
-        # its leaf rule (Imported 3 in directory mode, Forward_Decl 3 in the
-        # main header); builtin, anonymous, standard records are unchanged.
+        # its leaf rule (Forward_Decl 3 in the main header; the sibling
+        # Imported 3 was removed by U89); builtin, anonymous, standard
+        # records are unchanged.
         self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, file="/h/valid.h"))
         self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, file=self.MAIN))
         self.assertIsNone(f(ref_file=self.MAIN, main_decl=True, file=None))
@@ -745,38 +772,53 @@ class ClassifyPure(unittest.TestCase):
         self.assertIsNone(f(kind=K.TYPEDEF_DECL))
 
     def test_type_ref(self):
-        def f(decl_file="/x/o.h", decl_kind=K.STRUCT_DECL, std=False, in_imp=False, in_fwd=False, found=False):
-            return self.ml(cursors.classify_type_ref(decl_file, decl_kind, std, in_imp, in_fwd, found,
-                                                     self.VALID, self.MAIN))
+        # U89: the declaration's file, `valid` and `main` are gone with the
+        # sibling Import 1.5 branch (a record in valid.h was Import 1.5
+        # under VALID).  Every non-std record or typedef is Forward_Decl 1.5,
+        # wherever it is declared.
+        def f(decl_kind=K.STRUCT_DECL, std=False, in_imp=False, in_fwd=False, found=False):
+            return self.ml(cursors.classify_type_ref(decl_kind, std, in_imp, in_fwd, found))
         self.assertEqual(f(in_fwd=True, std=True), (M.DROP, "Skip in_imports"))
         self.assertEqual(f(in_imp=True), (M.DROP, "Skip in_imports"))
         self.assertIsNone(f(found=True))
         self.assertIsNone(f(found=True, std=True))
         self.assertEqual(f(std=True, decl_kind=K.TYPEDEF_DECL), (M.STD_IMPORT, "Import 1.5"))
-        self.assertEqual(f(decl_file="/h/valid.h"), (M.FORWARD_OPAQUE, "Import 1.5"))
-        self.assertEqual(f(decl_file=self.MAIN), (M.FORWARD_OPAQUE, "Forward_Decl 1.5"))
-        self.assertEqual(f(decl_file="/h/valid.h", decl_kind=K.TYPEDEF_DECL), (M.FORWARD_TYPEDEF, "Forward_Decl 1.5"))
+        self.assertEqual(f(), (M.FORWARD_OPAQUE, "Forward_Decl 1.5"))
+        self.assertEqual(f(decl_kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 1.5"))
+        self.assertEqual(f(decl_kind=K.TYPEDEF_DECL), (M.FORWARD_TYPEDEF, "Forward_Decl 1.5"))
 
     def test_leaf(self):
+        # U89: `main` is gone with the sibling Imported 3 branch (a record
+        # in valid.h was Imported 3 under VALID); under the collector's
+        # scope a sibling takes no leaf decision, as any external header.
         def f(file, kind=K.STRUCT_DECL, std=False):
-            return self.ml(cursors.classify_leaf(file, kind, std, self.VALID, self.MAIN))
+            return self.ml(cursors.classify_leaf(file, kind, std, self.SCOPE))
         self.assertEqual(f("/x/o.h", K.TYPEDEF_DECL, True), (M.STD_IMPORT, "Imported 3"))
-        self.assertEqual(f("/h/valid.h"), (M.FORWARD_OPAQUE, "Imported 3"))
+        self.assertIsNone(f("/h/valid.h"))
+        self.assertIsNone(f("/h/valid.h", K.TYPEDEF_DECL))
         self.assertEqual(f(self.MAIN), (M.FORWARD_OPAQUE, "Forward_Decl 3"))
+        self.assertEqual(f(self.MAIN, K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 3"))
         self.assertIsNone(f(self.MAIN, K.FUNCTION_DECL))
         self.assertIsNone(f("/x/o.h"))
 
     def test_finish(self):
-        def f(decl_file="/x/o.h", utt_file="/x/o.h", utt_kind=K.TYPEDEF_DECL, std=False, same=False):
+        # U89: `utt_file` and `main` are gone with the sibling Imported 2
+        # branch (an underlying record in valid.h was Imported 2, the
+        # underlying required, under VALID).  Under the collector's scope a
+        # typedef in valid.h is external: Forward_Decl 2 (and 2.2).
+        def f(decl_file="/x/o.h", utt_kind=K.TYPEDEF_DECL, std=False, same=False):
             return [(c.mode, c.label, c.underlying) for c in cursors.classify_finish(
-                decl_file, K.TYPEDEF_DECL, utt_file, utt_kind, std, same, self.VALID, self.MAIN)]
-        self.assertEqual(f(std=True, utt_file="/h/valid.h"), [(M.STD_IMPORT, "Imported 2", False)])
-        self.assertEqual(f(utt_file="/h/valid.h", utt_kind=K.STRUCT_DECL), [(M.FORWARD_OPAQUE, "Imported 2", True)])
+                decl_file, K.TYPEDEF_DECL, utt_kind, std, same, self.SCOPE)]
+        self.assertEqual(f(std=True), [(M.STD_IMPORT, "Imported 2", False)])
+        self.assertEqual(f(std=True, decl_file=self.MAIN), [(M.STD_IMPORT, "Imported 2", False)])
         self.assertEqual(f(), [(M.FORWARD_TYPEDEF, "Forward_Decl 2.2", True),
                                (M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
         self.assertEqual(f(same=True), [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
         self.assertEqual(f(utt_kind=K.STRUCT_DECL), [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
-        self.assertEqual(f(decl_file="/h/valid.h", utt_file=self.MAIN), [])
+        self.assertEqual(f(decl_file="/h/valid.h", utt_kind=K.STRUCT_DECL),
+                         [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
+        self.assertEqual(f(decl_file=self.MAIN), [])
+        self.assertEqual(f(decl_file=self.MAIN, utt_kind=K.STRUCT_DECL), [])
 
     def test_record(self):
         f = cursors.classify_record

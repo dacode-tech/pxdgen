@@ -1526,6 +1526,13 @@ class Requirement(NamedTuple):
 # `seen`, the children, the membership tests on its output indexes, the
 # worklist, the emission and the debug output.  None means the site takes no
 # decision and the walk goes on.
+#
+# `valid` is the collector's scope, which is the main header only (D15, U88):
+# `file in valid` means `file == main`.  The rules only a parsed non-main
+# header could reach (Import 1.5, Imported 2 and Imported 3 for a project
+# declaration) were retired with it (U89); those labels remain for the
+# standard-library imports only.  A scope wider than {main} would classify
+# a non-main header's declarations as the main header's.
 
 class Classification(NamedTuple):
     """
@@ -1559,7 +1566,16 @@ def classify_context(has_import_parent: bool, import_parent_file: Optional[str],
 
 def classify_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
                             in_imports: bool, valid: set) -> Classification:
-    """Pre-order: a record visited as the child or underlying type of a typedef."""
+    """
+    Pre-order: a record visited as the child or underlying type of a typedef.
+
+    Skip 2: the record is in the main header, which declares it itself, so
+    no forward is taken.  Reached when a main-header typedef that no root
+    reaches (inside a C++ namespace, the f1_cxx_typedef shape) is visited
+    through a typedef chain, and its child is the record it defines
+    (`namespace N { typedef struct {...} T0; typedef T0 T; } typedef N::T
+    U;`).  Before U88 a record in a parsed non-main header took it too.
+    """
     if file in valid:
         return Classification(RequirementMode.DROP, 'Skip 2')
     if not in_imports:
@@ -1590,8 +1606,8 @@ def classify_opaque_typedef_record(file: Optional[str], kind: clang.cindex.Curso
 
     None: not this case; the record is visited as a leaf, as before.  A
     standard-library record (`struct tm`) is left to the leaf's import; a
-    record declared in the parsed headers keeps the leaf rule (Forward_Decl
-    3, Imported 3).
+    record declared in the main header keeps the leaf rule (Forward_Decl
+    3).
     """
     if not (self_named or (main_typedef and file is not None)):
         return None
@@ -1625,8 +1641,8 @@ def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
     the reference.  None: not this case, the record is visited as a leaf, as
     before.  A record without a name or a file of its own (builtin,
     anonymous) cannot be declared by name; a standard record is left to the
-    leaf's import; a record declared in the parsed headers keeps the leaf
-    rule (Forward_Decl 3, Imported 3).
+    leaf's import; a record declared in the main header keeps the leaf rule
+    (Forward_Decl 3).
 
     `main_declarator`: the reference is parented by a declarator kind in
     MAIN_DECLARATOR_KINDS: a function parameter (`void g(struct Ext *e);`,
@@ -1659,12 +1675,16 @@ def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
     return Classification(forward_mode(kind), 'Forward_Decl 0.7')
 
 
-def classify_type_ref(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
-                      std_import: bool, in_imports: bool, in_fwd: bool, utt_found: bool,
-                      valid: set, main: str) -> Optional[Classification]:
+def classify_type_ref(decl_kind: clang.cindex.CursorKind,
+                      std_import: bool, in_imports: bool, in_fwd: bool,
+                      utt_found: bool) -> Optional[Classification]:
     """
     A type reference with a definition outside the namespace's children.
     None: the underlying type is walked first and the Finish site decides.
+
+    The declaration's file takes no part: before U89 a record in a parsed
+    non-main header was Import 1.5, unreachable since the scope is the main
+    header (U88); it is Forward_Decl 1.5 as in file mode.
     """
     if in_imports or in_fwd:
         return Classification(RequirementMode.DROP, 'Skip in_imports')
@@ -1672,36 +1692,39 @@ def classify_type_ref(decl_file: Optional[str], decl_kind: clang.cindex.CursorKi
         return None
     if std_import:
         return Classification(RequirementMode.STD_IMPORT, 'Import 1.5')
-    if decl_file in valid and decl_file != main and decl_kind in ANON_KINDS:
-        return Classification(forward_mode(decl_kind), 'Import 1.5')
     return Classification(forward_mode(decl_kind), 'Forward_Decl 1.5')
 
 
 def classify_leaf(file: Optional[str], kind: clang.cindex.CursorKind, std_import: bool,
-                  valid: set, main: str) -> Optional[Classification]:
-    """A childless cursor that is not a type reference."""
+                  valid: set) -> Optional[Classification]:
+    """
+    A childless cursor that is not a type reference.  Forward_Decl 3: a
+    record declared, without members, in the main header (`struct X;`).
+    Before U89 any declaration in a parsed non-main header was Imported 3,
+    unreachable since the scope is the main header (U88).
+    """
     if std_import:
         return Classification(RequirementMode.STD_IMPORT, 'Imported 3')
-    if file in valid and file != main:
-        return Classification(forward_mode(kind), 'Imported 3')
     if kind in ANON_KINDS and file in valid:
         return Classification(forward_mode(kind), 'Forward_Decl 3')
     return None
 
 
 def classify_finish(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
-                    utt_file: Optional[str], utt_kind: clang.cindex.CursorKind,
+                    utt_kind: clang.cindex.CursorKind,
                     std_import: bool, same_spec: bool,
-                    valid: set, main: str) -> Tuple[Classification, ...]:
+                    valid: set) -> Tuple[Classification, ...]:
     """
     Post-order, after the underlying type's walk: a typedef `decl` whose
     underlying type has the declaration `utt_decl`.  Returns the decisions in
     emission order.  `same_spec` is whether both specializations hash equal.
+
+    The underlying declaration's file takes no part: before U89 one in a
+    parsed non-main header was required itself (Imported 2, underlying),
+    unreachable since the scope is the main header (U88).
     """
     if std_import:
         return (Classification(RequirementMode.STD_IMPORT, 'Imported 2'),)
-    if utt_file in valid and utt_file != main:
-        return (Classification(forward_mode(utt_kind), 'Imported 2', True),)
     if decl_file not in valid:
         alias = ()
         if not same_spec and utt_kind == clang.cindex.CursorKind.TYPEDEF_DECL:
@@ -1760,7 +1783,9 @@ class DeclCollector:
                       other header is external.  Namespace passes
                       {main_header} (D15, U88), so a directory-mode run
                       collects exactly as file mode.  The classifiers'
-                      `valid_headers` parameter receives this set.
+                      `valid` parameter receives this set; since U89
+                      they carry no rule for a parsed non-main header,
+                      so the scope must be {main_header}.
         @param children: The namespace's top-level children (read only).
         @param verbose: Print the collector debug trace to stdout.
         """
@@ -1994,9 +2019,8 @@ class DeclCollector:
         in_imports = spec in self.project_imports
         in_fwd = spec in self.forward_declarations
         no_decl = utt_decl.kind == clang.cindex.CursorKind.NO_DECL_FOUND
-        decision = classify_type_ref(decl_file, decl.kind, bool(STD_IMPORTS.get(spec.address)),
-                                     in_imports, in_fwd, not no_decl,
-                                     self.scope, self.main_header)
+        decision = classify_type_ref(decl.kind, bool(STD_IMPORTS.get(spec.address)),
+                                     in_imports, in_fwd, not no_decl)
         if decision is None:
             # Post-order: the decision for `decl` follows its underlying type's walk.
             stack.append(Finish('Imported 2', cursor, parent, import_parent, decl, utt_decl, depth))
@@ -2048,7 +2072,7 @@ class DeclCollector:
             print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
         spec = specialize(cursor)
         decision = classify_leaf(cursor_file, cursor.kind, bool(STD_IMPORTS.get(spec.address)),
-                                 self.scope, self.main_header)
+                                 self.scope)
         if decision is not None:
             self._record(spec, decision, depth, parent)
 
@@ -2062,13 +2086,12 @@ class DeclCollector:
         cursor, decl, utt_decl = item.cursor, item.decl, item.utt_decl
         decl_file = self._get_file_location(decl)
         spec = specialize(decl)
-        utt_file = self._get_file_location(utt_decl)
         utt_spec = specialize(utt_decl)
         if debug:
             print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
-        decisions = classify_finish(decl_file, spec.cursor.kind, utt_file, utt_spec.cursor.kind,
+        decisions = classify_finish(decl_file, spec.cursor.kind, utt_spec.cursor.kind,
                                     bool(STD_IMPORTS.get(spec.address)), hash(spec) == hash(utt_spec),
-                                    self.scope, self.main_header)
+                                    self.scope)
         for decision in decisions:
             self._record(utt_spec if decision.underlying else spec, decision, depth, cursor)
 
