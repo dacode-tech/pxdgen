@@ -27,7 +27,7 @@ __all__ = ["ClassifyFixtures", "ClassifyPure"]
 
 CLASSIFY_DIR = os.path.join(FIXTURES_DIR, "classify")
 SEAM = ("classify_context", "classify_typedef_record", "classify_opaque_typedef_record",
-        "classify_type_ref", "classify_leaf", "classify_finish", "classify_record")
+        "classify_declarator_record", "classify_type_ref", "classify_leaf", "classify_finish", "classify_record")
 
 K = clang.cindex.CursorKind
 
@@ -35,10 +35,10 @@ K = clang.cindex.CursorKind
 class Collected:
     """The outcome of collecting one fixture's namespace."""
 
-    def __init__(self, case, valid_extra=(), language="c", verbose=False):
+    def __init__(self, case, valid_extra=(), language="c", verbose=False, main="main.h"):
         load_extensions()
         case_dir = os.path.join(CLASSIFY_DIR, case)
-        self.main = os.path.join(case_dir, "main.h")
+        self.main = os.path.join(case_dir, main)
         valid = {self.main} | {os.path.join(case_dir, h) for h in valid_extra}
         args = ["-x", language, "-I", case_dir] + [a for d in EXTRA_INCLUDE for a in ("-I", d)]
         tu = clang.cindex.Index.create().parse(self.main, args)
@@ -166,6 +166,111 @@ class ClassifyFixtures(unittest.TestCase):
                                '    # ctypedef Opaque Opaque\n'
                                '    # ctypedef Local Local\n'
                                '    void use(Opaque*, Local*)')
+
+    def test_forward_typedef_closure(self):
+        # U54/N1, the glib GSourceFunc and qemu/typedefs.h qemu_irq shape: a
+        # typedef outside the parsed headers is forwarded (Forward_Decl 1.5)
+        # with the declarations its declarator names, inserted, and so
+        # rendered, before it.  IRQState has no definition; it is required
+        # as a record named in a typedef's declarator (Forward_Decl 0.7).
+        got = Collected("fwd_typedef_closure", main="user.h")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "gboolean"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "gpointer"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "GSourceFunc"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "IRQState"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "qemu_irq")])
+        self.assertEqual(got.stdout.getvalue(), "")
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("user.h", False)))
+        self.assertEqual(text, 'cdef extern from "user.h":\n'
+                               '    ctypedef int gboolean\n'
+                               '    ctypedef void* gpointer\n'
+                               '    ctypedef gboolean (*GSourceFunc)(gpointer)\n'
+                               '    ctypedef struct IRQState:\n'
+                               '        pass\n'
+                               '    ctypedef IRQState* qemu_irq\n'
+                               '    void user_add_timeout(GSourceFunc)\n'
+                               '    void user_raise(qemu_irq)')
+
+    def test_forward_typedef_closure_chain(self):
+        # U54: the closure through typedef chains (Forward_Decl 2.2), function
+        # parameters (Opaque), function results (Ret) and array elements
+        # (Getter); the undefined records are Forward_Decl 0.7.  Node is
+        # defined and forwarded opaque by the typedef-record rule
+        # (Forward_Decl 0): its members are not walked, so the cycle
+        # Node -> NodeFn -> Node is not followed and Member is not required.
+        got = Collected("fwd_typedef_chain", main="user.h")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "IRQState"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2.2", K.TYPEDEF_DECL, "qemu_irq"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "irq_alias"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "Node"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Node"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Opaque"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2.2", K.TYPEDEF_DECL, "NodeFn"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "NodeFnAlias"),
+                          (M.DROP, "Skip in_imports", K.TYPEDEF_DECL, "NodeFn"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Ret"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "Getter"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "GetterArr")])
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("user.h", False)))
+        self.assertEqual(text, 'cdef extern from "user.h":\n'
+                               '    ctypedef struct IRQState:\n'
+                               '        pass\n'
+                               '    ctypedef IRQState* qemu_irq\n'
+                               '    ctypedef qemu_irq irq_alias\n'
+                               '    ctypedef struct Node:\n'
+                               '        pass\n'
+                               '    # ctypedef Node Node\n'
+                               '    ctypedef struct Opaque:\n'
+                               '        pass\n'
+                               '    ctypedef void (*NodeFn)(Node*, Opaque*)\n'
+                               '    ctypedef NodeFn NodeFnAlias\n'
+                               '    ctypedef struct Ret:\n'
+                               '        pass\n'
+                               '    ctypedef Ret* (*Getter)(unsigned long)\n'
+                               '    ctypedef Getter[2] GetterArr\n'
+                               '    void user_alias(irq_alias)\n'
+                               '    void user_node_alias(NodeFnAlias)\n'
+                               '    void user_node(NodeFn)\n'
+                               '    void user_get(GetterArr)')
+
+    def test_forward_typedef_closure_seen(self):
+        # U54: the closure visits the typedef as the typedef-chain path does,
+        # so `seen` is shared.  Closed first, the chain finds the typedef
+        # done and still records the alias (2), the repeat of 2.2 a DROP.
+        got = Collected("fwd_typedef_chain", main="user_rev.h")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "Node"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Node"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "Opaque"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "NodeFn"),
+                          (M.DROP, "Skip in_imports", K.TYPEDEF_DECL, "NodeFn"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "NodeFnAlias"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "IRQState"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "qemu_irq"),
+                          (M.DROP, "Skip in_imports", K.TYPEDEF_DECL, "qemu_irq"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "irq_alias")])
+
+    def test_forward_typedef_closure_skip(self):
+        # U54: the closure declares no record without a name or a file of
+        # its own.  The builtin __builtin_va_list is forwarded but not
+        # entered, so the compiler's __va_list_tag is not forwarded (the
+        # q_qom_object/q_qapi_error va_list shape); the anonymous record
+        # behind anon_p gets no `(unnamed at <host path>)` forward.  anon_t
+        # names its anonymous record directly and keeps Forward_Decl 0.
+        got = Collected("fwd_typedef_skip", main="user.h")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "__builtin_va_list"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "vlog_fn"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "anon_p"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0", K.STRUCT_DECL, "anon_t"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "anon_t"),
+                          (M.FORWARD_TYPEDEF, "Forward_Decl 1.5", K.TYPEDEF_DECL, "anon_tp")])
+        self.assertEqual(got.stdout.getvalue(), "")
+        names = [t.name for t in got.space.forward_declarations]
+        self.assertNotIn("__va_list_tag", names)
+        self.assertFalse([n for n in names if "unnamed" in n])
 
     def test_forward_decl_1_5(self):
         got = Collected("fd15")
@@ -309,6 +414,26 @@ class ClassifyPure(unittest.TestCase):
         self.assertEqual(f(kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
         self.assertEqual(f(in_imp=True), (M.DROP, "Skip 3"))
         self.assertIsNone(f(self_named=False))
+        self.assertIsNone(f(std=True))
+        self.assertIsNone(f(file=self.MAIN))
+        self.assertIsNone(f(file="/h/valid.h"))
+        self.assertIsNone(f(kind=K.TYPEDEF_DECL))
+
+    def test_declarator_record(self):
+        def f(ref_file="/x/t.h", file="/x/o.h", kind=K.STRUCT_DECL, named=True, std=False, in_imp=False):
+            return self.ml(cursors.classify_declarator_record(ref_file, file, kind, named, std, in_imp,
+                                                              self.VALID))
+        self.assertEqual(f(), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
+        self.assertEqual(f(kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 0.7"))
+        self.assertEqual(f(in_imp=True), (M.DROP, "Skip 3"))
+        # The reference: inside a parsed header (a main-header typedef, the
+        # U84 shape) or with no file (a builtin's declarator).
+        self.assertIsNone(f(ref_file=self.MAIN))
+        self.assertIsNone(f(ref_file="/h/valid.h"))
+        self.assertIsNone(f(ref_file=None))
+        # The record: builtin (no file), anonymous, standard, parsed.
+        self.assertIsNone(f(file=None))
+        self.assertIsNone(f(named=False))
         self.assertIsNone(f(std=True))
         self.assertIsNone(f(file=self.MAIN))
         self.assertIsNone(f(file="/h/valid.h"))

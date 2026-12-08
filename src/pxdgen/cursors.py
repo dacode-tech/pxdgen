@@ -1580,6 +1580,30 @@ def classify_opaque_typedef_record(file: Optional[str], kind: clang.cindex.Curso
     return Classification(forward_mode(kind), 'Forward_Decl 0.5')
 
 
+def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
+                               kind: clang.cindex.CursorKind, named: bool, std_import: bool,
+                               in_imports: bool, valid: set) -> Optional[Classification]:
+    """
+    The forward typedef closure (U54): a record with no definition anywhere,
+    named in the declarator of a typedef outside the parsed headers, directly
+    or as a function parameter (`typedef struct IRQState *qemu_irq;`).  The
+    leaf rule takes no decision outside the parsed headers, so without a
+    forward the typedef names an undeclared type.  `ref_file` is the file of
+    the reference.  None: not this case, the record is visited as a leaf, as
+    before.  A record without a name or a file of its own (builtin,
+    anonymous) cannot be declared by name; a standard record is left to the
+    leaf's import; a record declared in the parsed headers keeps the leaf
+    rule (Forward_Decl 3, Imported 3).
+    """
+    if ref_file is None or ref_file in valid or kind not in ANON_KINDS:
+        return None
+    if file is None or not named or std_import or file in valid:
+        return None
+    if in_imports:
+        return Classification(RequirementMode.DROP, 'Skip 3')
+    return Classification(forward_mode(kind), 'Forward_Decl 0.7')
+
+
 def classify_type_ref(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
                       std_import: bool, in_imports: bool, in_fwd: bool, utt_found: bool,
                       valid: set, main: str) -> Optional[Classification]:
@@ -1656,6 +1680,17 @@ class Finish(NamedTuple):
     decl: Optional[clang.cindex.Cursor]
     utt_decl: Optional[clang.cindex.Cursor]
     depth: int = 0
+
+
+class Require(NamedTuple):
+    """
+    Worklist item: take `decision` for `spec` after the pushed subtree, the
+    walk of the declarations it names (the forward typedef closure).
+    """
+    spec: CCursor
+    decision: Classification
+    parent: Optional[clang.cindex.Cursor]
+    depth: int
 
 
 class DeclCollector:
@@ -1745,6 +1780,8 @@ class DeclCollector:
             item = stack.pop()
             if type(item) is Finish:
                 self._finish(item)
+            elif type(item) is Require:
+                self._record(item.spec, item.decision, item.depth, item.parent)
             else:
                 self._visit(item, stack)
 
@@ -1777,6 +1814,17 @@ class DeclCollector:
 
         # Pre-order: a record named only through its typedef.
         if parent_kind == clang.cindex.CursorKind.TYPEDEF_DECL and cursor.kind in ANON_KINDS:
+            if (utils.is_anonymous(cursor) and cursor_file not in self.valid_headers
+                    and parent.underlying_typedef_type.get_declaration() != cursor):
+                # An anonymous record inside the declarator of a typedef
+                # outside the parsed headers (`typedef struct {...} *P;`,
+                # reached by the forward typedef closure or a typedef
+                # chain): no name declares it, so no forward is recorded.
+                # A typedef naming it directly (`typedef struct {...} T;`)
+                # keeps the rule below.
+                if debug:
+                    print(f"{'  ' * depth}Skip anonymous declarator record")
+                return
             spec = specialize(cursor)
             decision = classify_typedef_record(cursor_file, spec.cursor.kind,
                                                spec in self.project_imports, self.valid_headers)
@@ -1840,6 +1888,19 @@ class DeclCollector:
                 if decision is not None:
                     self._record(spec, decision, depth + 1)
                     return
+            if (cursor.kind in TYPE_REFS and referenced.kind in ANON_KINDS
+                    and parent_kind in TYPEDEF_KINDS + (clang.cindex.CursorKind.PARM_DECL,)):
+                # Forward typedef closure: a record named in the declarator
+                # of a typedef outside the parsed headers.
+                spec = specialize(referenced)
+                decision = classify_declarator_record(
+                    cursor_file, self._get_file_location(referenced), referenced.kind,
+                    not utils.is_anonymous(referenced),
+                    bool(STD_IMPORTS.get(spec.address)),
+                    spec in self.project_imports, self.valid_headers)
+                if decision is not None:
+                    self._record(spec, decision, depth + 1)
+                    return
             if cursor.kind in TYPE_REFS + ANON_KINDS:
                 stack.append(Visit(cursor.referenced, cursor, import_parent, depth + 1))
             if debug:
@@ -1888,6 +1949,31 @@ class DeclCollector:
 
         if debug and decision.mode is RequirementMode.DROP:
             print(f"{'  ' * depth}Skip in_imports={in_imports} in_fwd={in_fwd} no_decl={no_decl}")
+        if (decision.mode is RequirementMode.FORWARD_TYPEDEF
+                and decl_file is not None and decl_file not in self.valid_headers):
+            # Forward typedef closure (U54): the typedef is re-declared
+            # locally with a pointer, function or array type whose named
+            # types (`gboolean (*GSourceFunc)(gpointer)`, `struct IRQState
+            # *qemu_irq`) must be declared too.  Visit the typedef, which
+            # walks the type references of its declarator only (a record
+            # it names is not entered), and take the decision afterwards,
+            # so the dependencies are inserted, and rendered, first.  The
+            # visit is the one the typedef-chain path makes and does not
+            # depend on the reference site, so `seen` guards it.
+            #
+            # Only typedefs outside the parsed headers are closed.  A
+            # builtin (`__builtin_va_list`, no file) is forwarded but not
+            # entered, so its compiler record `__va_list_tag` is not.  A
+            # typedef in another parsed header is NOT closed: it is still
+            # forwarded alone, and the declarations it names are missing
+            # from this pxd (the walk skips that header's children and no
+            # cimport of them is emitted), so the pxd does not compile;
+            # directory mode is the same.  Open follow-up, qemu:U85.
+            if debug:
+                print(f"{'  ' * depth}Closure: {spec.name}")
+            stack.append(Require(spec, decision, import_parent, depth))
+            stack.append(Visit(decl, cursor, cursor, depth + 1))
+            return
         self._record(spec, decision, depth, import_parent)
         if debug and decision.mode is not RequirementMode.DROP:
             print(f"{'  ' * depth}<<< 2 spec={spec.name} utt={utt_decl.spelling}")
