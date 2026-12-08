@@ -1562,6 +1562,23 @@ def classify_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
     return Classification(RequirementMode.DROP, 'Skip 3')
 
 
+def classify_opaque_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
+                                   self_named: bool, in_imports: bool,
+                                   valid: set) -> Optional[Classification]:
+    """
+    A record with no definition anywhere, named by the type reference of a
+    typedef of the same name (`typedef struct X X;` repeated in the main
+    header, the monitor/monitor.h `Monitor` shape).  Without a forward the
+    typedef renders only as the `# ctypedef X X` comment and X is undeclared.
+    None: not this case; the record is visited as a leaf, as before.
+    """
+    if not self_named or kind not in ANON_KINDS or file in valid:
+        return None
+    if in_imports:
+        return Classification(RequirementMode.DROP, 'Skip 3')
+    return Classification(forward_mode(kind), 'Forward_Decl 0.5')
+
+
 def classify_type_ref(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
                       std_import: bool, in_imports: bool, in_fwd: bool, utt_found: bool,
                       valid: set, main: str) -> Optional[Classification]:
@@ -1810,6 +1827,17 @@ class DeclCollector:
         if decl is None:
             if debug:
                 print(f"{'  ' * depth}No declaration: {cursor.spelling} [{cursor.kind}, ref={cursor.referenced.kind}, parent={parent.kind}] {cursor_file}")
+            referenced = cursor.referenced
+            if (cursor.kind in TYPE_REFS and parent_kind in TYPEDEF_KINDS
+                    and referenced.kind in ANON_KINDS):
+                spec = specialize(referenced)
+                decision = classify_opaque_typedef_record(
+                    self._get_file_location(referenced), referenced.kind,
+                    referenced.spelling == parent.spelling,
+                    spec in self.project_imports, self.valid_headers)
+                if decision is not None:
+                    self._record(spec, decision, depth + 1)
+                    return
             if cursor.kind in TYPE_REFS + ANON_KINDS:
                 stack.append(Visit(cursor.referenced, cursor, import_parent, depth + 1))
             if debug:

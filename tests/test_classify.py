@@ -26,8 +26,8 @@ from pxdgen.extensions import load_extensions
 __all__ = ["ClassifyFixtures", "ClassifyPure"]
 
 CLASSIFY_DIR = os.path.join(FIXTURES_DIR, "classify")
-SEAM = ("classify_context", "classify_typedef_record", "classify_type_ref",
-        "classify_leaf", "classify_finish", "classify_record")
+SEAM = ("classify_context", "classify_typedef_record", "classify_opaque_typedef_record",
+        "classify_type_ref", "classify_leaf", "classify_finish", "classify_record")
 
 K = clang.cindex.CursorKind
 
@@ -147,6 +147,25 @@ class ClassifyFixtures(unittest.TestCase):
                                '    ctypedef struct S:\n'
                                '        pass\n'
                                '    void use(S*)')
+
+    def test_forward_decl_0_5(self):
+        # F2, monitor/monitor.h shape: `typedef struct Opaque Opaque;` repeated
+        # in the main header, with no definition anywhere.  The record is
+        # forwarded once, so the cimported typedef is usable; Local, an
+        # incomplete main-header record, keeps Forward_Decl 3.
+        got = Collected("fd05_opaque")
+        self.assertEqual([r for r in got.requirements if r[0] is not M.DROP],
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0.5", K.STRUCT_DECL, "Opaque"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Local")])
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("main.h", False)))
+        self.assertEqual(text, 'cdef extern from "main.h":\n'
+                               '    ctypedef struct Opaque:\n'
+                               '        pass\n'
+                               '    ctypedef struct Local:\n'
+                               '        pass\n'
+                               '    # ctypedef Opaque Opaque\n'
+                               '    # ctypedef Local Local\n'
+                               '    void use(Opaque*, Local*)')
 
     def test_forward_decl_1_5(self):
         got = Collected("fd15")
@@ -281,6 +300,17 @@ class ClassifyPure(unittest.TestCase):
         self.assertEqual(self.ml(f("/h/valid.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 2"))
         self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, False, self.VALID)), (M.FORWARD_OPAQUE, "Forward_Decl 0"))
         self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 3"))
+
+    def test_opaque_typedef_record(self):
+        def f(file="/x/o.h", kind=K.STRUCT_DECL, self_named=True, in_imp=False):
+            return self.ml(cursors.classify_opaque_typedef_record(file, kind, self_named, in_imp, self.VALID))
+        self.assertEqual(f(), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
+        self.assertEqual(f(kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
+        self.assertEqual(f(in_imp=True), (M.DROP, "Skip 3"))
+        self.assertIsNone(f(self_named=False))
+        self.assertIsNone(f(file=self.MAIN))
+        self.assertIsNone(f(file="/h/valid.h"))
+        self.assertIsNone(f(kind=K.TYPEDEF_DECL))
 
     def test_type_ref(self):
         def f(decl_file="/x/o.h", decl_kind=K.STRUCT_DECL, std=False, in_imp=False, in_fwd=False, found=False):
