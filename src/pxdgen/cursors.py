@@ -1712,12 +1712,20 @@ def classify_leaf(file: Optional[str], kind: clang.cindex.CursorKind, std_import
 
 def classify_finish(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind,
                     utt_kind: clang.cindex.CursorKind,
-                    std_import: bool, same_spec: bool,
+                    std_import: bool, same_spec: bool, utt_child: bool,
                     valid: set) -> Tuple[Classification, ...]:
     """
     Post-order, after the underlying type's walk: a typedef `decl` whose
     underlying type has the declaration `utt_decl`.  Returns the decisions in
     emission order.  `same_spec` is whether both specializations hash equal.
+    `utt_child` is whether `utt_decl`, resolved to its definition, is one of
+    the namespace's top-level children.
+
+    A declaration whose definition is among the children is never
+    forward-declared (qemu:U60): the namespace declares it itself, so the
+    underlying typedef alias (Forward_Decl 2.2) is skipped; the typedef
+    itself still takes Forward_Decl 2.  The Visit path applies the same
+    rule (`decl in self.children`).
 
     The underlying declaration's file takes no part: before U89 one in a
     parsed non-main header was required itself (Imported 2, underlying),
@@ -1727,7 +1735,8 @@ def classify_finish(decl_file: Optional[str], decl_kind: clang.cindex.CursorKind
         return (Classification(RequirementMode.STD_IMPORT, 'Imported 2'),)
     if decl_file not in valid:
         alias = ()
-        if not same_spec and utt_kind == clang.cindex.CursorKind.TYPEDEF_DECL:
+        if (not same_spec and not utt_child
+                and utt_kind == clang.cindex.CursorKind.TYPEDEF_DECL):
             alias = (Classification(forward_mode(utt_kind), 'Forward_Decl 2.2', True),)
         return alias + (Classification(forward_mode(decl_kind), 'Forward_Decl 2'),)
     return ()
@@ -2089,9 +2098,11 @@ class DeclCollector:
         utt_spec = specialize(utt_decl)
         if debug:
             print(f"{'  ' * depth}<<< 3 spec={spec.name} utt={utt_decl.spelling}")
+        # `utt_decl` is already resolved to its definition (_type_ref).
+        utt_child = utt_decl in self.children
         decisions = classify_finish(decl_file, spec.cursor.kind, utt_spec.cursor.kind,
                                     bool(STD_IMPORTS.get(spec.address)), hash(spec) == hash(utt_spec),
-                                    self.scope)
+                                    utt_child, self.scope)
         for decision in decisions:
             self._record(utt_spec if decision.underlying else spec, decision, depth, cursor)
 

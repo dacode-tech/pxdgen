@@ -513,6 +513,19 @@ class ClassifyFixtures(unittest.TestCase):
         labels = [r[1] for r in got.requirements]
         self.assertLess(labels.index("Forward_Decl 2.2"), labels.index("Forward_Decl 2"))
 
+    def test_forward_decl_2_2_child(self):
+        # U60: never forward-declare a declaration whose definition is
+        # among the namespace's children.  Bar's underlying typedef Foo is
+        # a main-header top-level child, so Bar takes Forward_Decl 2 alone;
+        # fd22, whose underlying A_t is defined outside, keeps its 2.2.
+        got = Collected("fd22_child")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_TYPEDEF, "Forward_Decl 2", K.TYPEDEF_DECL, "Bar")])
+        self.assertNotIn((M.FORWARD_TYPEDEF, "Forward_Decl 2.2"), got.decisions)
+        ext = Collected("fd22")
+        self.assertIn((M.FORWARD_TYPEDEF, "Forward_Decl 2.2", K.TYPEDEF_DECL, "A_t"),
+                      ext.requirements)
+
     def test_forward_decl_3(self):
         got = Collected("fd3")
         self.check(got, M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Fwd")
@@ -806,9 +819,11 @@ class ClassifyPure(unittest.TestCase):
         # branch (an underlying record in valid.h was Imported 2, the
         # underlying required, under VALID).  Under the collector's scope a
         # typedef in valid.h is external: Forward_Decl 2 (and 2.2).
-        def f(decl_file="/x/o.h", utt_kind=K.TYPEDEF_DECL, std=False, same=False):
+        # U60: `child` (the underlying definition is a namespace child)
+        # skips the 2.2 alias only.
+        def f(decl_file="/x/o.h", utt_kind=K.TYPEDEF_DECL, std=False, same=False, child=False):
             return [(c.mode, c.label, c.underlying) for c in cursors.classify_finish(
-                decl_file, K.TYPEDEF_DECL, utt_kind, std, same, self.SCOPE)]
+                decl_file, K.TYPEDEF_DECL, utt_kind, std, same, child, self.SCOPE)]
         self.assertEqual(f(std=True), [(M.STD_IMPORT, "Imported 2", False)])
         self.assertEqual(f(std=True, decl_file=self.MAIN), [(M.STD_IMPORT, "Imported 2", False)])
         self.assertEqual(f(), [(M.FORWARD_TYPEDEF, "Forward_Decl 2.2", True),
@@ -819,6 +834,10 @@ class ClassifyPure(unittest.TestCase):
                          [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
         self.assertEqual(f(decl_file=self.MAIN), [])
         self.assertEqual(f(decl_file=self.MAIN, utt_kind=K.STRUCT_DECL), [])
+        self.assertEqual(f(child=True), [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
+        self.assertEqual(f(child=True, same=True), [(M.FORWARD_TYPEDEF, "Forward_Decl 2", False)])
+        self.assertEqual(f(child=True, std=True), [(M.STD_IMPORT, "Imported 2", False)])
+        self.assertEqual(f(child=True, decl_file=self.MAIN), [])
 
     def test_record(self):
         f = cursors.classify_record
