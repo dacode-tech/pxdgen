@@ -1582,7 +1582,8 @@ def classify_opaque_typedef_record(file: Optional[str], kind: clang.cindex.Curso
 
 def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
                                kind: clang.cindex.CursorKind, named: bool, std_import: bool,
-                               in_imports: bool, valid: set) -> Optional[Classification]:
+                               in_imports: bool, parameter: bool,
+                               valid: set, main: str) -> Optional[Classification]:
     """
     The forward typedef closure (U54): a record with no definition anywhere,
     named in the declarator of a typedef outside the parsed headers, directly
@@ -1594,8 +1595,17 @@ def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
     anonymous) cannot be declared by name; a standard record is left to the
     leaf's import; a record declared in the parsed headers keeps the leaf
     rule (Forward_Decl 3, Imported 3).
+
+    `parameter`: the reference is a function parameter's type.  A parameter
+    in the main header (`void g(struct Ext *e);`, U87) is the same shape:
+    the record is declared only outside the parsed headers, the leaf rule
+    takes no decision there, and the parameter would name an undeclared
+    type.  A reference by a main-header typedef (`typedef struct Foo Bar;`,
+    U84) is not a parameter and keeps returning None.
     """
-    if ref_file is None or ref_file in valid or kind not in ANON_KINDS:
+    if ref_file is None or kind not in ANON_KINDS:
+        return None
+    if ref_file in valid and not (parameter and ref_file == main):
         return None
     if file is None or not named or std_import or file in valid:
         return None
@@ -1891,13 +1901,16 @@ class DeclCollector:
             if (cursor.kind in TYPE_REFS and referenced.kind in ANON_KINDS
                     and parent_kind in TYPEDEF_KINDS + (clang.cindex.CursorKind.PARM_DECL,)):
                 # Forward typedef closure: a record named in the declarator
-                # of a typedef outside the parsed headers.
+                # of a typedef outside the parsed headers; or (U87) named
+                # by a main-header parameter.
                 spec = specialize(referenced)
                 decision = classify_declarator_record(
                     cursor_file, self._get_file_location(referenced), referenced.kind,
                     not utils.is_anonymous(referenced),
                     bool(STD_IMPORTS.get(spec.address)),
-                    spec in self.project_imports, self.valid_headers)
+                    spec in self.project_imports,
+                    parent_kind == clang.cindex.CursorKind.PARM_DECL,
+                    self.valid_headers, self.main_header)
                 if decision is not None:
                     self._record(spec, decision, depth + 1)
                     return
