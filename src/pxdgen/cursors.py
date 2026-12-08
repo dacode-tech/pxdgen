@@ -1563,16 +1563,17 @@ def classify_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
 
 
 def classify_opaque_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
-                                   self_named: bool, in_imports: bool,
+                                   self_named: bool, std_import: bool, in_imports: bool,
                                    valid: set) -> Optional[Classification]:
     """
     A record with no definition anywhere, named by the type reference of a
     typedef of the same name (`typedef struct X X;` repeated in the main
     header, the monitor/monitor.h `Monitor` shape).  Without a forward the
     typedef renders only as the `# ctypedef X X` comment and X is undeclared.
-    None: not this case; the record is visited as a leaf, as before.
+    None: not this case; the record is visited as a leaf, as before.  A
+    standard-library record (`struct tm`) is left to the leaf's import.
     """
-    if not self_named or kind not in ANON_KINDS or file in valid:
+    if not self_named or std_import or kind not in ANON_KINDS or file in valid:
         return None
     if in_imports:
         return Classification(RequirementMode.DROP, 'Skip 3')
@@ -1834,6 +1835,7 @@ class DeclCollector:
                 decision = classify_opaque_typedef_record(
                     self._get_file_location(referenced), referenced.kind,
                     referenced.spelling == parent.spelling,
+                    bool(STD_IMPORTS.get(spec.address)),
                     spec in self.project_imports, self.valid_headers)
                 if decision is not None:
                     self._record(spec, decision, depth + 1)

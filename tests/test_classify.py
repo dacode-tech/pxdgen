@@ -302,12 +302,14 @@ class ClassifyPure(unittest.TestCase):
         self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 3"))
 
     def test_opaque_typedef_record(self):
-        def f(file="/x/o.h", kind=K.STRUCT_DECL, self_named=True, in_imp=False):
-            return self.ml(cursors.classify_opaque_typedef_record(file, kind, self_named, in_imp, self.VALID))
+        def f(file="/x/o.h", kind=K.STRUCT_DECL, self_named=True, std=False, in_imp=False):
+            return self.ml(cursors.classify_opaque_typedef_record(file, kind, self_named, std, in_imp,
+                                                                  self.VALID))
         self.assertEqual(f(), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
         self.assertEqual(f(kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
         self.assertEqual(f(in_imp=True), (M.DROP, "Skip 3"))
         self.assertIsNone(f(self_named=False))
+        self.assertIsNone(f(std=True))
         self.assertIsNone(f(file=self.MAIN))
         self.assertIsNone(f(file="/h/valid.h"))
         self.assertIsNone(f(kind=K.TYPEDEF_DECL))
