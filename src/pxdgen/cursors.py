@@ -1563,17 +1563,34 @@ def classify_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
 
 
 def classify_opaque_typedef_record(file: Optional[str], kind: clang.cindex.CursorKind,
-                                   self_named: bool, std_import: bool, in_imports: bool,
-                                   valid: set) -> Optional[Classification]:
+                                   self_named: bool, main_typedef: bool, std_import: bool,
+                                   in_imports: bool, valid: set) -> Optional[Classification]:
     """
-    A record with no definition anywhere, named by the type reference of a
-    typedef of the same name (`typedef struct X X;` repeated in the main
-    header, the monitor/monitor.h `Monitor` shape).  Without a forward the
-    typedef renders only as the `# ctypedef X X` comment and X is undeclared.
+    A record with no definition anywhere, declared outside the parsed
+    headers, named by the type reference of a typedef.  The typedef is
+    either of the same name (`typedef struct X X;` repeated in the main
+    header, the monitor/monitor.h `Monitor` shape, F2) or any typedef in
+    the main header (`main_typedef`, U84): a renaming (`typedef struct Foo
+    Bar;`), a pointer (`typedef struct PT *PTp;`) or the result of a
+    function pointer (`typedef struct FR *(*FnRet)(...);`).  Without a
+    forward the typedef renders as the `# ctypedef X X` comment or as
+    `ctypedef Foo Bar`, and the record is undeclared.
+
+    `self_named`: the record and the typedef have the same name, wherever
+    the typedef is.  `main_typedef`: the type reference is in the main
+    header; the record must then have a file of its own (a builtin record
+    cannot be declared by name).  A renaming typedef outside the main
+    header is left to the forward typedef closure
+    (classify_declarator_record, Forward_Decl 0.7).
+
     None: not this case; the record is visited as a leaf, as before.  A
-    standard-library record (`struct tm`) is left to the leaf's import.
+    standard-library record (`struct tm`) is left to the leaf's import; a
+    record declared in the parsed headers keeps the leaf rule (Forward_Decl
+    3, Imported 3).
     """
-    if not self_named or std_import or kind not in ANON_KINDS or file in valid:
+    if not (self_named or (main_typedef and file is not None)):
+        return None
+    if std_import or kind not in ANON_KINDS or file in valid:
         return None
     if in_imports:
         return Classification(RequirementMode.DROP, 'Skip 3')
@@ -1622,9 +1639,9 @@ def classify_declarator_record(ref_file: Optional[str], file: Optional[str],
     and `main_declarator` holds.  The first case also covers a declarator
     the main header renders from text it includes (a field from a header
     `#include`d inside a main-header struct body).  A reference by a
-    main-header typedef (`typedef struct Foo Bar;`, U84) is not a main
-    declarator: the typedef is a renaming whose record keeps its own rule,
-    and it keeps returning None.
+    main-header typedef (`typedef struct Foo Bar;`) is not a main
+    declarator and keeps returning None: classify_opaque_typedef_record
+    decides that record first (U84, Forward_Decl 0.5).
     """
     if ref_file is None or kind not in ANON_KINDS:
         return None
@@ -1916,6 +1933,7 @@ class DeclCollector:
                 decision = classify_opaque_typedef_record(
                     self._get_file_location(referenced), referenced.kind,
                     referenced.spelling == parent.spelling,
+                    cursor_file == self.main_header,
                     bool(STD_IMPORTS.get(spec.address)),
                     spec in self.project_imports, self.valid_headers)
                 if decision is not None:

@@ -317,16 +317,73 @@ class ClassifyFixtures(unittest.TestCase):
                          [(M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "VUndef"),
                           (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
 
-    def test_parameter_record_rename_unchanged(self):
-        # U87 leaves the U84 shape alone: a main-header renaming typedef of
-        # an undefined external record is no parameter, so Ext is still not
-        # forwarded and `ctypedef Ext Renamed` names an undeclared type.
+    def test_parameter_record_rename(self):
+        # U84: a main-header renaming typedef of an undefined external record
+        # is no parameter (the U87 declarator rule still takes no decision),
+        # but the opaque typedef rule now forwards Ext (Forward_Decl 0.5), so
+        # `ctypedef Ext Renamed` no longer names an undeclared type.
         got = Collected("param_record", main="rename.h")
-        self.assertEqual(got.requirements, [])
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 0.5", K.STRUCT_DECL, "Ext")])
+        self.assertNotIn((M.FORWARD_OPAQUE, "Forward_Decl 0.7"), got.decisions)
         text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("rename.h", False)))
         self.assertEqual(text, 'cdef extern from "rename.h":\n'
+                               '    ctypedef struct Ext:\n'
+                               '        pass\n'
                                '    ctypedef Ext Renamed\n'
                                '    void use_renamed(Renamed*)')
+
+    def test_rename_typedef_record(self):
+        # U84: main-header typedefs naming, under another name, a record with
+        # no definition declared only outside the parsed headers.  Before U84
+        # only the self-named typedef (F2) forwarded the record, so Foo, PT
+        # and FR were undeclared in file mode.  Each declarator form is
+        # forwarded opaque by the opaque typedef rule (Forward_Decl 0.5): a
+        # renaming (Bar), a pointer (PTp) and a function pointer's result
+        # (FnRet).  FP, the function pointer's parameter, keeps the U87
+        # declarator rule (Forward_Decl 0.7); lconv keeps its standard
+        # import and Local, a main-header record, its leaf rule.
+        got = Collected("rename_typedef")
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Local"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.5", K.STRUCT_DECL, "Foo"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.5", K.STRUCT_DECL, "PT"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.5", K.STRUCT_DECL, "FR"),
+                          (M.FORWARD_OPAQUE, "Forward_Decl 0.7", K.STRUCT_DECL, "FP"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+        self.assertEqual(got.stdout.getvalue(), "")
+        text = "\n".join(list(got.space.import_strings(False)) + list(got.space.lines("main.h", False)))
+        self.assertEqual(text, 'from libc.locale cimport lconv as lconv\n'
+                               'cdef extern from "main.h":\n'
+                               '    ctypedef struct Local:\n'
+                               '        pass\n'
+                               '    ctypedef struct Foo:\n'
+                               '        pass\n'
+                               '    ctypedef struct PT:\n'
+                               '        pass\n'
+                               '    ctypedef struct FR:\n'
+                               '        pass\n'
+                               '    ctypedef struct FP:\n'
+                               '        pass\n'
+                               '    ctypedef Foo Bar\n'
+                               '    ctypedef PT* PTp\n'
+                               '    ctypedef FR* (*FnRet)(FP*)\n'
+                               '    ctypedef lconv LC\n'
+                               '    ctypedef Local LocalAlias\n'
+                               '    void use(Bar*, PTp, FnRet, LC*, LocalAlias*)')
+
+    def test_rename_typedef_record_parsed(self):
+        # U84, directory mode at this commit: other.h is a parsed header, so
+        # every record keeps its leaf rule (Imported 3), exactly as before.
+        got = Collected("rename_typedef", valid_extra=["other.h"])
+        self.assertEqual(got.requirements,
+                         [(M.FORWARD_OPAQUE, "Forward_Decl 3", K.STRUCT_DECL, "Local"),
+                          (M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "Foo"),
+                          (M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "PT"),
+                          (M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "FR"),
+                          (M.FORWARD_OPAQUE, "Imported 3", K.STRUCT_DECL, "FP"),
+                          (M.STD_IMPORT, "Imported 3", K.STRUCT_DECL, "lconv")])
+        self.assertNotIn((M.FORWARD_OPAQUE, "Forward_Decl 0.5"), got.decisions)
 
     def test_forward_typedef_closure_chain(self):
         # U54: the closure through typedef chains (Forward_Decl 2.2), function
@@ -543,9 +600,9 @@ class ClassifyPure(unittest.TestCase):
         self.assertEqual(self.ml(f("/x/o.h", K.STRUCT_DECL, True, self.VALID)), (M.DROP, "Skip 3"))
 
     def test_opaque_typedef_record(self):
-        def f(file="/x/o.h", kind=K.STRUCT_DECL, self_named=True, std=False, in_imp=False):
-            return self.ml(cursors.classify_opaque_typedef_record(file, kind, self_named, std, in_imp,
-                                                                  self.VALID))
+        def f(file="/x/o.h", kind=K.STRUCT_DECL, self_named=True, main_td=False, std=False, in_imp=False):
+            return self.ml(cursors.classify_opaque_typedef_record(file, kind, self_named, main_td, std,
+                                                                  in_imp, self.VALID))
         self.assertEqual(f(), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
         self.assertEqual(f(kind=K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
         self.assertEqual(f(in_imp=True), (M.DROP, "Skip 3"))
@@ -554,6 +611,21 @@ class ClassifyPure(unittest.TestCase):
         self.assertIsNone(f(file=self.MAIN))
         self.assertIsNone(f(file="/h/valid.h"))
         self.assertIsNone(f(kind=K.TYPEDEF_DECL))
+        # U84: a main-header typedef of another name (renaming, pointer,
+        # function pointer result) forwards the same record ...
+        self.assertEqual(f(self_named=False, main_td=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
+        self.assertEqual(f(self_named=False, main_td=True, kind=K.UNION_DECL),
+                         (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
+        self.assertEqual(f(self_named=False, main_td=True, in_imp=True), (M.DROP, "Skip 3"))
+        # ... with the same record guards: standard, parsed (main or
+        # sibling), not a record, and builtin (no file of its own).
+        self.assertIsNone(f(self_named=False, main_td=True, std=True))
+        self.assertIsNone(f(self_named=False, main_td=True, file=self.MAIN))
+        self.assertIsNone(f(self_named=False, main_td=True, file="/h/valid.h"))
+        self.assertIsNone(f(self_named=False, main_td=True, kind=K.TYPEDEF_DECL))
+        self.assertIsNone(f(self_named=False, main_td=True, file=None))
+        # The self-named typedef (F2) is unchanged by main_td.
+        self.assertEqual(f(main_td=True), (M.FORWARD_OPAQUE, "Forward_Decl 0.5"))
 
     def test_declarator_record(self):
         def f(ref_file="/x/t.h", file="/x/o.h", kind=K.STRUCT_DECL, named=True, std=False, in_imp=False,
