@@ -284,7 +284,8 @@ class PxdGen:
                 px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
 
         # Identify namespaces
-        namespaces = utils.find_namespaces(tu.cursor, valid_headers, self.opts.recursive)
+        namespaces = utils.find_namespaces(tu.cursor, valid_headers, self.opts.recursive,
+                                            verbose=self.opts.verbose)
         # The top-level 'C' namespace
         namespaces[''] = [tu.cursor]
 

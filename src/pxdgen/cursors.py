@@ -1198,6 +1198,17 @@ class Struct(CCursor):
         )
 
 
+def _safe_attr(cursor: Any, name: str) -> Any:
+    """
+    Read one cursor attribute for a diagnostic: an attribute that raises
+    is rendered as `<name: ExceptionType>` instead of raising again.
+    """
+    try:
+        return getattr(cursor, name)
+    except Exception as e:
+        return f"<{name}: {type(e).__name__}>"
+
+
 class Namespace:
     def __init__(self, cursors: list, recursive: bool, use_whitelist: bool, main_header: str,  valid_headers: set, search_paths: list, *_,
                  verbose: bool = False, clang_args: Optional[List[str]] = None):
@@ -1476,8 +1487,10 @@ class Namespace:
             return False
         try:
             return child.location.file is not None
-        except AttributeError:
-            print(f"SKIP attr error {child.spelling} {child.kind} {child.location.file}")
+        except AttributeError as e:
+            # The diagnostic must not touch the attribute that just failed.
+            print(f"SKIP attr error {_safe_attr(child, 'spelling')} "
+                  f"{_safe_attr(child, 'kind')}: {e}", file=sys.stderr)
             return False
             
     def _fill_declarations(self, parent: Optional[clang.cindex.Cursor], cursor: clang.cindex.Cursor, depth: int,

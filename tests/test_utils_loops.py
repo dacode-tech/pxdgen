@@ -322,15 +322,24 @@ class FindNamespacesLoop(unittest.TestCase):
         cls.main = os.path.join(LOOPS_DIR, "main.hpp")
 
     def run_both(self, cursor, valid, recursive, **kwargs):
-        new_out, old_out = StringIO(), StringIO()
+        """
+        Run the loop with verbose=True against the oracle (which always
+        printed) and once more with the default, which must print nothing
+        (qemu:U66) and return the same result.
+        """
+        new_out, old_out, quiet_out = StringIO(), StringIO(), StringIO()
         with redirect_stdout(new_out):
-            new = find_namespaces(cursor, valid, recursive, **kwargs)
+            new = find_namespaces(cursor, valid, recursive, verbose=True, **kwargs)
         with redirect_stdout(old_out):
             old = old_find_namespaces(cursor, valid, recursive, **kwargs)
+        with redirect_stdout(quiet_out):
+            quiet = find_namespaces(cursor, valid, recursive, **kwargs)
         self.assertEqual(describe(new), describe(old))
         for key in new:
             self.assertEqual(new[key], old[key])
         self.assertEqual(new_out.getvalue(), old_out.getvalue())
+        self.assertEqual(describe(quiet), describe(new))
+        self.assertEqual(quiet_out.getvalue(), "")
         return new, new_out.getvalue()
 
     @staticmethod
@@ -373,6 +382,21 @@ class FindNamespacesLoop(unittest.TestCase):
         # nested class is printed and walked, as before.
         self.assertEqual(list(result), ["Hidden", ""])
         self.assertEqual(out, self.printed(["Hidden"]))
+
+    def test_dump_only_when_verbose(self):
+        # qemu:U66: the namespace/class dump is opt-in through -v. The
+        # default and an explicit verbose=False print nothing; verbose=True
+        # prints exactly the lines the pre-U66 walk printed unconditionally.
+        for kwargs in ({}, {"verbose": False}):
+            out = StringIO()
+            with redirect_stdout(out):
+                result = find_namespaces(self.tu.cursor, {self.main}, False, **kwargs)
+            self.assertEqual(out.getvalue(), "")
+            self.assertEqual(describe(result), EXPECTED_VALID)
+        out = StringIO()
+        with redirect_stdout(out):
+            find_namespaces(self.tu.cursor, {self.main}, True, verbose=True)
+        self.assertEqual(out.getvalue(), self.printed(STDOUT_RECURSIVE))
 
     def test_deep_nesting_beyond_recursion_limit(self):
         # Fake cursors: a namespace chain deeper than the recursion limit.

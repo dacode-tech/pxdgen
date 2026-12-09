@@ -15,6 +15,7 @@
 #    along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import os.path
+import sys
 import clang.cindex
 from typing import List, Dict, Tuple, Callable, Optional
 from ..constants import *
@@ -28,6 +29,8 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
     @param cursor: Clang Cursor.
     @param valid_headers: Header whitelist set for filtering.
     @param recursive: Use all namespaces, rather than just the ones in valid_headers.
+    @param kwargs: `curr_name`, the name prefix of `cursor`; `verbose`,
+    print every scanned namespace/class child to stdout (default off).
     @return: Dictionary in the following form:
     {
         "A::B::C": [clang.cindex.Cursor c1, clang.cindex.Cursor c2 ...],
@@ -43,6 +46,8 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
                 d1[key] = ns_list
             ns_list += d2[key]
 
+    verbose = kwargs.get("verbose", False)
+
     def _enter(cursor, curr_name):
         # Add all namespaces under the current cursor
         namespaces = list()
@@ -53,7 +58,7 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
                 child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child),
                 recursive or os.path.abspath(child.location.file.name) in valid_headers
             ))
-            if child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child):
+            if verbose and (child.kind == clang.cindex.CursorKind.NAMESPACE or is_cppclass(child)):
                 print(f"Namespace: {child.spelling}")
             if add_cond:
                 namespaces.append(child)
@@ -500,17 +505,17 @@ def get_import_string(importer: clang.cindex.Cursor, importee: clang.cindex.Curs
 
         # Same file, no import required
         if importer_file is None or importee_file is None:
-            print(f"Warning: No file found for {importer.location} or {importee.location}")
+            print(f"Warning: No file found for {importer.location} or {importee.location}", file=sys.stderr)
             return None
         if importer_file.name == importee_file.name or importee_file.name == default:
-            print(f"Warning: {importee.spelling} {importer.location} == {importee.location}")
+            print(f"Warning: {importee.spelling} {importer.location} == {importee.location}", file=sys.stderr)
             return None
 
         try:
             _, module_path = get_module_path_from_file(importee_file.name, search_paths)
             return f"from {module_path} cimport {importee_dot[0]}"
         except FileNotFoundError:
-            print(f"WARN: Could not find module path for {importee_file.name}")
+            print(f"WARN: Could not find module path for {importee_file.name}", file=sys.stderr)
             return None
 
     # Handle std:: imports

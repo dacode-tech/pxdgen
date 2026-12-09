@@ -11,6 +11,7 @@ from test_clang_args import *  # noqa: F401,F403 - one command runs every suite
 from test_classify import *  # noqa: F401,F403
 from test_utils_loops import *  # noqa: F401,F403
 from test_macros import *  # noqa: F401,F403
+from test_diagnostics import *  # noqa: F401,F403
 
 
 TEST_CODE = """{}
