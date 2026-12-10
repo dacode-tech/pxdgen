@@ -1,0 +1,149 @@
+"""
+Tests for anonymous enum constants (qemu:U64, D24 amended): the
+constants of a namespace-level anonymous enum that no declaration names
+as its type are declared `const <C type> NAME`, typed like a D14 macro
+(int, or the enum's underlying type when the value does not fit int),
+instead of members of a synthesised `cdef enum pxdgen_anon_toplevel_N`.
+Cython typed an expression on such a member as the synthesised enum, a
+type C does not have, so a `def` returning one failed to compile.  An
+anonymous enum a declaration names, a struct-scope anonymous enum and a
+named enum keep the enum block; a def returning a member of the first
+two still fails to compile (the variable needs the enum; not covered).
+
+Run from anywhere: python tests/test_anon_enum.py (or tests/run_tests.py,
+which also runs these).
+"""
+import os
+import shutil
+import subprocess
+import sys
+import sysconfig
+import tempfile
+import unittest
+
+from _harness import FIXTURES_DIR
+from test_clang_args import read_tree, run_cli
+
+__all__ = ["AnonEnumConstants"]
+
+ENUM_DIR = os.path.join(FIXTURES_DIR, "anon_enum")
+REGS = os.path.join(ENUM_DIR, "regs.h")
+
+REGS_C = """
+cdef extern from "regs.h":
+    const int A_CTRL
+    const int R_CTRL
+    const int R_CTRL_EN_SHIFT
+    const int R_CTRL_EN_LENGTH
+    const int R_CTRL_EN_MASK
+    const int R_CTRL_BUSY_SHIFT
+    const int R_CTRL_BUSY_LENGTH
+    const unsigned int R_CTRL_BUSY_MASK
+    const int A_WIDE
+    const int R_WIDE
+    const int R_WIDE_HI_SHIFT
+    const int R_WIDE_HI_LENGTH
+    const unsigned long R_WIDE_HI_MASK
+    const int E_ONE
+    const int E_TWO
+    const int E_NEG
+    cdef enum pxdgen_anon_toplevel_0:
+        REF_A = 7
+    pxdgen_anon_toplevel_0 ref_var
+    cdef enum pxdgen_anon_Holder_0:
+        INNER = 5
+    ctypedef struct Holder:
+        pxdgen_anon_Holder_0 kind
+    cdef enum Named:
+        NAMED_A = 1
+        NAMED_B = 2
+
+
+"""
+
+# A def returning a constant makes Cython convert it through the
+# expression's C type; the C asserts pin the values the declarations
+# omit.
+STUB = """# cython: language_level=3
+cimport regs as m
+
+cdef extern from *:
+    \"\"\"
+    #include "regs.h"
+    _Static_assert(A_CTRL == 4, "A_CTRL");
+    _Static_assert(R_CTRL == 1, "R_CTRL");
+    _Static_assert(R_CTRL_BUSY_MASK == 0x80000000u, "BUSY mask");
+    _Static_assert(R_WIDE_HI_MASK == 0xffffffff00000000ULL, "HI mask");
+    _Static_assert(sizeof(R_WIDE_HI_MASK) == 8, "HI mask width");
+    _Static_assert(E_NEG == -1, "E_NEG");
+    \"\"\"
+
+def a_ctrl():
+    return m.A_CTRL
+
+def busy_mask():
+    return m.R_CTRL_BUSY_MASK
+
+def hi_mask():
+    return m.R_WIDE_HI_MASK
+
+def e_neg():
+    return m.E_NEG
+"""
+
+
+class AnonEnumConstants(unittest.TestCase):
+    def generate(self, out, language="c"):
+        proc = run_cli(["-x", language, "-p", ENUM_DIR, "-o", out,
+                        "-j", "1", REGS])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertNotIn("Traceback", proc.stderr)
+        return read_tree(out)
+
+    def test_typed_constants(self):
+        out = tempfile.mkdtemp(prefix="pxdgen-anon-enum-")
+        try:
+            self.assertEqual(self.generate(out), {"regs.pxd": REGS_C})
+        finally:
+            shutil.rmtree(out)
+
+    def test_cplusplus_underlying_types(self):
+        # In C++ an enumerator has the enum type; it is declared as the
+        # enum's underlying integer type.
+        out = tempfile.mkdtemp(prefix="pxdgen-anon-enum-")
+        try:
+            pxd = self.generate(out, "c++")["regs.pxd"]
+        finally:
+            shutil.rmtree(out)
+        self.assertIn("    const unsigned int A_CTRL\n", pxd)
+        self.assertIn("    const unsigned long R_WIDE_HI_MASK\n", pxd)
+        self.assertIn("    const int E_NEG\n", pxd)
+        self.assertNotIn("cdef enum pxdgen_anon_toplevel_1", pxd)
+
+    def test_def_return_compiles(self):
+        cc = next(filter(None, map(shutil.which, ("cc", "gcc"))), None)
+        if not cc:
+            self.skipTest("no cc or gcc on PATH")
+        out = tempfile.mkdtemp(prefix="pxdgen-anon-enum-cy-")
+        try:
+            self.generate(out)
+            pyx = os.path.join(out, "use_regs.pyx")
+            with open(pyx, "w") as f:
+                f.write(STUB)
+            target = pyx[:-len(".pyx")] + ".c"
+            cy = subprocess.run([sys.executable, "-m", "cython", "-3",
+                                 "-I", out, "-o", target, pyx],
+                                capture_output=True, text=True, timeout=300)
+            self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
+            c = subprocess.run([cc, "-fsyntax-only", "-I", ENUM_DIR,
+                                "-I", sysconfig.get_paths()["include"],
+                                target],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        finally:
+            shutil.rmtree(out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -109,10 +109,35 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     anonymous_decls = list(anonymous_decls.keys())
     prefix = '' if restrict else TAB
 
+    # qemu:U64 (D24, amended): the constants of a namespace-level
+    # anonymous enum that no declaration names as its type (the
+    # REG32/FIELD expansion `enum { A_FOO = 4 };`) are typed constants,
+    # `const <C type> NAME`, not members of a synthesised
+    # `cdef enum pxdgen_anon_<name>_<i>`: Cython would type an
+    # expression on such a constant as that enum, a name C does not
+    # have.  An anonymous enum that a declaration names as its type keeps
+    # the synthesised enum, which the declaration needs.
+    enum_constants = {}
+    if not restrict:
+        named = [utils.get_underlying_type(child.cursor.type)[0].get_declaration()
+                 for child in children if isinstance(child, DataType)]
+        for decl in anonymous_decls:
+            if isinstance(decl, Enumeration) and not any(decl == n for n in named):
+                consts = decl.constant_lines()
+                if consts is not None:
+                    enum_constants[decl] = consts
+    emitted = anonymous_decls
+    anonymous_decls = [d for d in anonymous_decls if d not in enum_constants]
+
     if not restrict:
         yield header
 
-    for i, cursor in enumerate(anonymous_decls):
+    for cursor in emitted:
+        if cursor in enum_constants:
+            for line in enum_constants[cursor]:
+                yield prefix + line
+            continue
+        i = anonymous_decls.index(cursor)
         for line in cursor.lines(name=f"pxdgen_anon_{name}_{i}", typedef=True):
             yield prefix + line 
 
@@ -969,6 +994,35 @@ class Enumeration(CCursor):
 
         if not gen:
             yield "pass"
+
+    def constant_lines(self) -> Optional[List[str]]:
+        """
+        The constants of this enum as typed declarations without a value,
+        `const <C type> NAME`, in source order (qemu:U64, D24 amended).
+
+        The type is the canonical type of each enumerator, mapped like a
+        D14 macro (`Macro.cython_type`): in C an enumerator is `int`, or,
+        when its value does not fit `int` (GNU C, C23), the enum's
+        underlying type, such as `unsigned int` for `0x80000000` and
+        `unsigned long` on LP64 for `0xffffffff00000000`; in C++ it is the
+        enum type, mapped to its underlying integer type.  The C compiler
+        supplies the value wherever the generated C names the constant.
+
+        @return: the lines, or None when the enum is not a definition, has
+                 no enumerator, or an enumerator type has no builtin
+                 spelling; the caller then keeps the enum block.
+        """
+        if not self.is_definition:
+            return None
+        lines = []
+        for child in self.cursor.get_children():
+            if child.kind != clang.cindex.CursorKind.ENUM_CONSTANT_DECL:
+                continue
+            ctype = Macro.cython_type(child.type.get_canonical())
+            if ctype is None:
+                return None
+            lines.append(f"const {ctype} {child.spelling}")
+        return lines or None
 
     @staticmethod
     def iterate(cursor: clang.cindex.Cursor) -> Generator[Tuple[clang.cindex.CursorKind, str, int], None, None]:
