@@ -2209,6 +2209,16 @@ class DeclCollector:
         debug = self.debug
         if debug:
             print(f"{'  ' * depth}SKIP {cursor.kind}({cursor.spelling}) parent={parent.kind if parent else None}")
+        if utils.is_anonymous(cursor):
+            # An empty anonymous record (`struct {} end_reset_fields;`,
+            # qemu:U146) is a definition without members, not a
+            # `struct X;` forward: its enclosing record already declares
+            # it under its pxdgen_anon_ name, as for one with members,
+            # and a forward could only spell clang's raw
+            # `struct (unnamed at <path>)`.
+            if debug:
+                print(f"{'  ' * depth}Skip empty anonymous record")
+            return
         spec = specialize(cursor)
         decision = classify_leaf(cursor_file, cursor.kind, bool(STD_IMPORTS.get(spec.address)),
                                  self.scope)
