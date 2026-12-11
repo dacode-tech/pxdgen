@@ -1501,6 +1501,37 @@ class Namespace:
 
         return base + namespace
 
+    def _std_without_module(self, t: CCursor, packed: bool) -> bool:
+        """
+        Whether the standard-library import `t`, declared in a parsed
+        header, takes its libc/libcpp cimport as if the header were not
+        parsed (qemu:U103).
+
+        A standard import declared in a parsed header is cimported from
+        that header's own pxd, which needs the header's module path.  A
+        header parsed by `-r -w` but outside every search path has none:
+        get_import_string warns and writes no import, and a typedef,
+        struct field or variable naming the type leaves Cython an unknown
+        identifier.  File mode cimports the same declaration from libc
+        (D15: a `-r`/`-w` run declares what file mode declares), so this
+        one does too.
+
+        Not when the namespace already declares it (a forward, such as
+        the Forward_Decl 2.2 alias of the U54 closure): declared or
+        cimported, never both.  Not for the main header's own
+        declarations (qemu:U102), nor in the packed `-r` mode without a
+        whitelist, where get_import_string writes no same-namespace
+        import; both are unchanged.
+        """
+        if (t in self.forward_declarations or t.file == self.main_header
+                or packed):
+            return False
+        try:
+            utils.get_module_path_from_file(t.cursor.location.file.name, self.search_paths)
+        except FileNotFoundError:
+            return True
+        return False
+
     def import_strings(self, include_all: bool) -> List[str]:
         """
         Import strings required for this namespace.
@@ -1511,20 +1542,19 @@ class Namespace:
         """
         result = dict.fromkeys([])
 
+        if self.recursive and self.use_whitelist:
+            packed = False
+        else:
+            packed = self.recursive
+
         for t, req in self.project_imports.items():
             child = req.parent
-            if t.file not in self.valid_headers:
-                # Handle if import should be done via libc/libcpp
-                stdpath = STD_IMPORTS.get(t.address)
-
-                if stdpath is not None:
-                    result[f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}"] = None
-                    continue
-
-            if self.recursive and self.use_whitelist:
-                packed = False
-            else:
-                packed = self.recursive
+            # Handle if import should be done via libc/libcpp
+            stdpath = STD_IMPORTS.get(t.address)
+            if stdpath is not None and (t.file not in self.valid_headers
+                                        or self._std_without_module(t, packed)):
+                result[f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}"] = None
+                continue
 
             default = self.main_header if self.recursive else None
             # print(child, t.cursor, t.address)
