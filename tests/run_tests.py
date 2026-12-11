@@ -13,6 +13,7 @@ from test_utils_loops import *  # noqa: F401,F403
 from test_macros import *  # noqa: F401,F403
 from test_diagnostics import *  # noqa: F401,F403
 from test_anon_enum import *  # noqa: F401,F403
+from test_record_scope import *  # noqa: F401,F403
 
 
 TEST_CODE = """{}

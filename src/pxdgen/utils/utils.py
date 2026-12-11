@@ -91,6 +91,32 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
         _update(stack[-1][2], ret)
 
 
+def scope_parent(cursor: clang.cindex.Cursor) -> Optional[clang.cindex.Cursor]:
+    """
+    The cursor whose scope names a declaration: its lexical parent,
+    except for a record/enum tag declaration that is not a definition
+    and that a struct, class or union only contains lexically.
+
+    An elaborated `struct X *` that first declares X inside a record
+    body (`struct S { struct X *p; };`) has S as its lexical parent but
+    declares X in the enclosing scope: the translation unit in C, the
+    nearest enclosing namespace in C++.  Clang records that scope as
+    the semantic parent, so the tag resolves there and is never dotted
+    through S (`S.X`).  A nested definition keeps its lexical parent,
+    which is where the generator emits it.
+
+    @param cursor: Clang cursor.
+    @return: The parent cursor, or None.
+    """
+    lexical = cursor.lexical_parent
+    if (lexical is not None and cursor.kind in ANON_KINDS
+            and lexical.kind in ANON_KINDS and not cursor.is_definition()):
+        semantic = cursor.semantic_parent
+        if semantic is not None and semantic != lexical:
+            return semantic
+    return lexical
+
+
 def containing_space(cursor: clang.cindex.Cursor, pred: Callable) -> str:
     """
     Traverse the tree of a cursor and create an address from each
@@ -101,7 +127,7 @@ def containing_space(cursor: clang.cindex.Cursor, pred: Callable) -> str:
     @return: A C++-like address.
     """
     parts = list()
-    parent = cursor.lexical_parent
+    parent = scope_parent(cursor)
 
     while parent is not None:
         if pred(parent):
