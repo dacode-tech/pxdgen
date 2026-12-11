@@ -12,9 +12,16 @@ real 128-bit size, alignment and calling convention.  QEMU's
 in `include/system/memory.h`, is the case.
 
 The keyword spelled without a typedef (a field, parameter, result,
-pointer, array or function-pointer parameter) cannot be named in
-Cython, and a narrower stand-in would truncate the values Cython
-copies, so those declarations are rejected (commented out).
+pointer, array, `_Atomic`, or a function pointer's parameter or result,
+with or without a prototype) cannot be named in Cython, and a narrower
+stand-in would truncate the values Cython copies, so those declarations
+are rejected (commented out).
+
+The mapping is declaration-layer only: Cython's arithmetic conversions
+rank the typedef as `long long`, so `x + <uint64_t>y` is typed
+`uint64_t` and its Python conversion truncates the 128-bit sum.  The
+safe idiom casts the other operand to the 128-bit typedef
+(`x + <Int128>y`); ARITH_STUB pins it, built and run.
 
 Run from anywhere: python tests/test_int128.py (or tests/run_tests.py,
 which also runs these).
@@ -63,8 +70,14 @@ cdef extern from "raw.h":
         Ok ok
         #  __int128 value
         #  unsigned __int128[2] arr
+        #  __int128 (*)() knr
+        #  _Atomic(__int128) atomic
     # ctypedef Raw Raw
     #  unsigned __int128 raw_fn(__int128)
+    #  __int128 (*)() raw_knr
+    #  ctypedef __int128 (*)() raw_knr_t
+    #  _Atomic(__int128) raw_atomic
+    #  _Atomic(unsigned __int128) * raw_atomic_ptr
     Ok ok_fn(Ok)
 
 
@@ -84,6 +97,37 @@ def probe(object a, object b):
     s.bits = b
     return (m.span_len(s, a), s.mask, s.bits, sizeof(m.Int128),
             sizeof(m.__uint128_t), cb(s.start, s.start, NULL))
+"""
+
+# The safe mixed-width idiom: the 64-bit operand is cast to the 128-bit
+# typedef, so Cython types each expression as Int128/UInt128 and converts
+# the full result.  Only types are used, so the module links without the
+# header's functions.
+ARITH_STUB = """# cython: language_level=3
+from libc.stdint cimport int64_t, uint64_t
+cimport int128 as m
+
+def add(object a, uint64_t u, int64_t s):
+    cdef m.Int128 x = a
+    return x + <m.Int128>u, x + <m.Int128>s, x - <m.Int128>u
+
+def uadd(object a, uint64_t u):
+    cdef m.UInt128 x = a
+    return x + <m.UInt128>u
+
+def width():
+    return sizeof(m.Int128), sizeof(m.UInt128), sizeof(m.Wide)
+"""
+
+ARITH_CHECK = """
+import use_arith as t
+big = 2 ** 100
+assert t.add(big, 1, -1) == (big + 1, big - 1, big - 1), t.add(big, 1, -1)
+assert t.add(-big, 2 ** 64 - 1, 5) == (-big + 2 ** 64 - 1, -big + 5,
+                                       -big - 2 ** 64 + 1)
+assert t.uadd(2 ** 127, 2 ** 63) == 2 ** 127 + 2 ** 63
+assert t.width() == (16, 16, 16), t.width()
+print("ok")
 """
 
 RAW_STUB = """# cython: language_level=3
@@ -159,6 +203,39 @@ class Int128Mapping(unittest.TestCase):
 
     def test_raw_stub_compiles(self):
         self.cythonize_and_compile(RAW, "raw", RAW_STUB)
+
+    def test_arith_cast_round_trip(self):
+        # Builds and imports the stub with the host compiler and Python
+        # headers only (no new dependency); a >64-bit value must survive.
+        cc = next(filter(None, map(shutil.which, ("cc", "gcc"))), None)
+        if not cc:
+            self.skipTest("no cc or gcc on PATH")
+        out = tempfile.mkdtemp(prefix="pxdgen-int128-arith-")
+        try:
+            self.run_pxdgen(out, INT128)
+            pyx = os.path.join(out, "use_arith.pyx")
+            with open(pyx, "w") as f:
+                f.write(ARITH_STUB)
+            target = pyx[:-len(".pyx")] + ".c"
+            cy = subprocess.run([sys.executable, "-m", "cython", "-3",
+                                 "-I", out, "-o", target, pyx],
+                                capture_output=True, text=True, timeout=300)
+            self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
+            ext = os.path.join(out, "use_arith" +
+                               sysconfig.get_config_var("EXT_SUFFIX"))
+            c = subprocess.run([cc, "-shared", "-fPIC", "-O1",
+                                "-I", INT128_DIR,
+                                "-I", sysconfig.get_paths()["include"],
+                                "-o", ext, target],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+            run = subprocess.run([sys.executable, "-c", ARITH_CHECK],
+                                 cwd=out, capture_output=True, text=True,
+                                 timeout=300)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.stdout, "ok\n")
+        finally:
+            shutil.rmtree(out)
 
 
 if __name__ == "__main__":

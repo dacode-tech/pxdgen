@@ -308,6 +308,13 @@ def int128_typedef_base(utt: clang.cindex.Type) -> Optional[str]:
     size themselves with `sizeof` of the typedef.  Only the signedness
     is chosen here.
 
+    The mapping is a declaration-layer one: Cython's usual arithmetic
+    conversions still rank the typedef as `long long`.  Mixed with an
+    unsigned 64-bit operand (`x + <uint64_t>y`), the expression gets the
+    64-bit type and its Python conversion truncates the 128-bit result
+    the C computed.  Cast the other operand to the 128-bit typedef
+    (`x + <Int128>y`) to keep the result 128-bit.
+
     @param utt: The typedef's underlying type, not canonicalized.
     @return: `long long` or `unsigned long long` (const-qualified as the
     type is), or None when the type is not a direct 128-bit integer.
@@ -318,25 +325,59 @@ def int128_typedef_base(utt: clang.cindex.Type) -> Optional[str]:
     return f"const {base}" if utt.is_const_qualified() else base
 
 
+def _atomic_value_type(t: clang.cindex.Type) -> Optional[clang.cindex.Type]:
+    """
+    The value type of an `_Atomic(T)` type (clang_Type_getValueType,
+    libclang >= 13), which the Python bindings do not wrap.
+
+    @param t: A Clang type of kind ATOMIC.
+    @return: T, or None when libclang does not export the function.
+    """
+    lib = clang.cindex.conf.lib
+    try:
+        fn = lib.clang_Type_getValueType
+    except AttributeError:
+        return None
+    if fn.restype is not clang.cindex.Type:
+        fn.argtypes = [clang.cindex.Type]
+        fn.restype = clang.cindex.Type
+    return clang.cindex.Type.from_result(fn(t), t)
+
+
 def is_int128_unsupported(t: clang.cindex.Type) -> bool:
     """
     Whether a type spells a host 128-bit integer without a typedef:
-    the type itself, through pointers, references and arrays, or in a
-    function prototype's result or parameters.  Cython cannot name such
-    a type (`'__int128' is not a type identifier`) and a narrower
-    stand-in would truncate the values Cython copies, so the declaration
-    is rejected.  A typedef name is not entered: a typedef of a direct
-    128-bit integer is mapped instead (int128_typedef_base).
+    the type itself, through pointers, references, arrays, `_Atomic`,
+    elaborated and unexposed sugar (`__typeof__`), or in the result or
+    parameters of a function type with or without a prototype.  Cython
+    cannot name such a type (`'__int128' is not a type identifier`) and
+    a narrower stand-in would truncate the values Cython copies, so the
+    declaration is rejected.  A typedef name is not entered: a typedef
+    of a direct 128-bit integer is mapped instead (int128_typedef_base).
 
     @param t: Clang type.
     @return: bool.
     """
+    kinds = clang.cindex.TypeKind
     ut, _ = get_underlying_type(t)
     if ut.kind in INT128_KINDS:
         return True
-    if ut.kind == clang.cindex.TypeKind.FUNCTIONPROTO:
+    if ut.kind == kinds.FUNCTIONPROTO:
         return is_int128_unsupported(ut.get_result()) or any(
             is_int128_unsupported(a) for a in ut.argument_types())
+    if ut.kind == kinds.FUNCTIONNOPROTO:
+        return is_int128_unsupported(ut.get_result())
+    if ut.kind == kinds.ELABORATED:
+        return is_int128_unsupported(ut.get_named_type())
+    if ut.kind == kinds.ATOMIC:
+        value = _atomic_value_type(ut)
+        if value is None:
+            return re.search(r"(?<!\w)__int128(?!\w)",
+                             ut.get_canonical().spelling) is not None
+        return is_int128_unsupported(value)
+    if ut.kind == kinds.UNEXPOSED:
+        canonical = ut.get_canonical()
+        return canonical.kind != kinds.UNEXPOSED and is_int128_unsupported(canonical)
     return False
 
 
