@@ -13,14 +13,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+from unittest import mock
 
+import _pxdgen
 from _harness import FIXTURES_DIR, LIBCLANG_PATH, SOURCE_PATHS, make_opts
 from _pxdgen import PxdGen, parse_args, normalize_clang_args
 
 __all__ = ["NormalizeArgv", "ArgvToClangArgs", "PassthroughEffect", "LegacyArgs",
-           "PoolPath", "SafeFlag"]
+           "PoolPath", "SafeFlag", "HardError", "WriteFiles"]
 
 X86_64 = platform.machine().lower() in ("x86_64", "amd64")
 
@@ -316,43 +318,198 @@ class PoolPath(unittest.TestCase):
         self.check("forkserver")
 
 
+def run_case(header, *extra):
+    """
+    Run the CLI on a header or directory into a temporary output.
+
+    @return: (CompletedProcess, {relative path: text} of the output).
+    """
+    out = tempfile.mkdtemp(prefix="pxdgen-safe-")
+    try:
+        relpath = header if os.path.isdir(header) else os.path.dirname(header)
+        proc = run_cli(["-x", "c", "-p", relpath, "-o", out] + list(extra) + [header])
+        return proc, read_tree(out)
+    finally:
+        shutil.rmtree(out)
+
+
+SAFE_DIR = os.path.join(FIXTURES_DIR, "safe")
+ERROR_H = os.path.join(SAFE_DIR, "error.h")
+FATAL_H = os.path.join(SAFE_DIR, "fatal.h")
+CLEAN_H = os.path.join(SAFE_DIR, "clean.h")
+MIXED_DIR = os.path.join(FIXTURES_DIR, "safe_dir")
+
+
 class SafeFlag(unittest.TestCase):
     """
-    Pins the pre-R1 exit status of -f safe: a clang error ends the worker
-    with os._exit(1), no pxd is written, and the run still exits 0. -j 1
-    keeps the worker pool for -f safe so this holds. F8 is expected to
-    change the status to non-zero; this test changes with it.
+    -f safe on a header with a clang Error diagnostic (F8b, contract 8):
+    the header gets no pxd and the run exits non-zero, at -j 1 (in
+    process) and -j 2 (worker pool) alike. Before F8b, -f safe ended the
+    worker with os._exit(1) and the run still exited 0, and without -f
+    safe the pxd was written.
     """
 
-    HEADER = os.path.join(FIXTURES_DIR, "safe", "error.h")
+    def check_failed(self, proc, files, word="Error"):
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(word, proc.stderr)
+        self.assertIn("no pxd written", proc.stderr)
+        self.assertNotIn("BrokenProcessPool", proc.stderr)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(files, {})
 
-    def run_case(self, *extra):
-        out = tempfile.mkdtemp(prefix="pxdgen-safe-")
+    def test_safe_j1(self):
+        self.check_failed(*run_case(ERROR_H, "-j", "1", "-f", "safe"))
+
+    def test_safe_j2(self):
+        self.check_failed(*run_case(ERROR_H, "-j", "2", "-f", "safe"))
+
+    def test_without_safe_j1(self):
+        self.check_failed(*run_case(ERROR_H, "-j", "1"))
+
+    def test_without_safe_j2(self):
+        self.check_failed(*run_case(ERROR_H, "-j", "2"))
+
+
+class HardError(unittest.TestCase):
+    """
+    F8b (contract 8): a clang Error/Fatal diagnostic or a per-file
+    exception fails that header, which gets no pxd and no stdout; the
+    other headers are still written, and the run exits non-zero.
+    """
+
+    def test_fatal_j1(self):
+        proc, files = run_case(FATAL_H, "-j", "1")
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Fatal", proc.stderr)
+        self.assertIn("pxdgen-safe-does-not-exist.h", proc.stderr)
+        self.assertEqual(files, {})
+
+    def test_fatal_j2(self):
+        proc, files = run_case(FATAL_H, "-j", "2")
+        self.assertNotEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("Fatal", proc.stderr)
+        self.assertEqual(files, {})
+
+    def test_clean_control(self):
+        for j in ("1", "2"):
+            with self.subTest(j=j):
+                proc, files = run_case(CLEAN_H, "-j", j)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("Failed", proc.stderr)
+                self.assertEqual(list(files), ["clean.pxd"])
+                self.assertIn("ok_clean(", files["clean.pxd"])
+
+    def test_directory_mixed(self):
+        # Without -f safe every header is handled: the clean one is
+        # written whatever the order, the failing one is absent.
+        for j in ("1", "2"):
+            with self.subTest(j=j):
+                proc, files = run_case(MIXED_DIR, "-j", j)
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                self.assertIn("broken.h: 1 clang error; no pxd written", proc.stderr)
+                self.assertEqual(list(files), ["clean.pxd"])
+                self.assertIn("ok_dir_clean(", files["clean.pxd"])
+
+    def test_directory_mixed_safe(self):
+        # -f safe stops at the first failure; whether clean.h ran first
+        # depends on the glob order, but broken.h never has a pxd.
+        for j in ("1", "2"):
+            with self.subTest(j=j):
+                proc, files = run_case(MIXED_DIR, "-j", j, "-f", "safe")
+                self.assertNotEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn("broken.pxd", files)
+                self.assertLessEqual(set(files), {"clean.pxd"})
+
+    def test_stdout_mode(self):
+        # No -o: a failing header prints nothing on stdout.
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = PxdGen(parse_args(["-x", "c", "-p", SAFE_DIR, FATAL_H])).run()
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("Fatal", err.getvalue())
+        out = StringIO()
+        with redirect_stdout(out), redirect_stderr(StringIO()):
+            rc = PxdGen(parse_args(["-x", "c", "-p", SAFE_DIR, CLEAN_H])).run()
+        self.assertEqual(rc, 0)
+        self.assertIn("ok_clean(", out.getvalue())
+
+    def test_exception_mid_output_leaves_no_pxd(self):
+        # An exception part way through the body: the traceback and
+        # 'Error: file=' are still reported, nothing is written.
+        def lines(self, *args, **kwargs):
+            yield "cdef extern from \"clean.h\":"
+            raise RuntimeError("injected")
+
+        out = tempfile.mkdtemp(prefix="pxdgen-exc-")
+        err = StringIO()
         try:
-            proc = run_cli(["-x", "c", "-p", os.path.dirname(self.HEADER), "-o", out]
-                           + list(extra) + [self.HEADER])
-            return proc, read_tree(out)
+            with mock.patch.object(_pxdgen.Namespace, "lines", lines), redirect_stderr(err):
+                rc = PxdGen(parse_args(["-x", "c", "-p", SAFE_DIR, "-j", "1",
+                                        "-o", out, CLEAN_H])).run()
+            self.assertEqual(rc, 1)
+            self.assertIn("Traceback", err.getvalue())
+            self.assertIn("Error: file=", err.getvalue())
+            self.assertEqual(read_tree(out), {})
         finally:
             shutil.rmtree(out)
 
-    def test_safe_j1(self):
-        proc, files = self.run_case("-j", "1", "-f", "safe")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("Error", proc.stderr)
-        self.assertEqual(files, {})
+    def test_main_exits_non_zero(self):
+        # main() raises SystemExit(1): an in-process caller that ignores
+        # the return value (the U7 harness) still fails.
+        save = sys.argv
+        sys.argv = ["pxdgen", "-x", "c", "-p", SAFE_DIR, "-j", "1", FATAL_H]
+        try:
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()), \
+                    self.assertRaises(SystemExit) as cm:
+                _pxdgen.main()
+            self.assertEqual(cm.exception.code, 1)
+        finally:
+            sys.argv = save
 
-    def test_safe_j2(self):
-        proc, files = self.run_case("-j", "2", "-f", "safe")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("Error", proc.stderr)
-        self.assertEqual(files, {})
 
-    def test_without_safe_writes(self):
-        proc, files = self.run_case("-j", "1")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("Error", proc.stderr)
-        self.assertEqual(list(files), ["error.pxd"])
-        self.assertIn("ok_before(", files["error.pxd"])
+class WriteFiles(unittest.TestCase):
+    """_write_files is all or nothing and leaves no temporary file."""
+
+    def test_success(self):
+        out = tempfile.mkdtemp(prefix="pxdgen-wf-")
+        try:
+            a, b = os.path.join(out, "a.pxd"), os.path.join(out, "sub", "b.pxd")
+            _pxdgen._write_files([(a, "A\n"), (b, "B\n")])
+            self.assertEqual(read_tree(out), {"a.pxd": "A\n", os.path.join("sub", "b.pxd"): "B\n"})
+        finally:
+            shutil.rmtree(out)
+
+    def test_failure_removes_everything(self):
+        out = tempfile.mkdtemp(prefix="pxdgen-wf-")
+        try:
+            a = os.path.join(out, "a.pxd")
+            with open(a, "w") as f:
+                f.write("old\n")
+            # The second target's directory is a regular file.
+            blocker = os.path.join(out, "blocker")
+            with open(blocker, "w") as f:
+                f.write("")
+            with self.assertRaises(OSError):
+                _pxdgen._write_files([(a, "A\n"), (os.path.join(blocker, "b.pxd"), "B\n")])
+            self.assertEqual(read_tree(out), {"a.pxd": "old\n", "blocker": ""})
+
+            # A failure after a target was replaced removes it too.
+            real_replace = os.replace
+            calls = []
+
+            def replace(src, dst):
+                calls.append(dst)
+                if len(calls) == 2:
+                    raise OSError("injected")
+                real_replace(src, dst)
+
+            c = os.path.join(out, "c.pxd")
+            with mock.patch.object(_pxdgen.os, "replace", replace), self.assertRaises(OSError):
+                _pxdgen._write_files([(a, "A\n"), (c, "C\n")])
+            self.assertEqual(read_tree(out), {"blocker": ""})
+        finally:
+            shutil.rmtree(out)
 
 
 if __name__ == "__main__":

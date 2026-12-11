@@ -21,6 +21,7 @@ import os.path
 import glob
 import clang.cindex
 import multiprocessing
+from io import StringIO
 import pxdgen.utils as utils
 from pxdgen.utils import TabWriter
 from pxdgen.cursors import Namespace, block
@@ -48,6 +49,50 @@ SEVERITY = {
 def px_log(*args, source: str = "PxdGen"):
     source = f"[{source}]"
     print(f"{source:.<15}", *args, sep='', file=sys.stderr)
+
+
+class HeaderFailed(Exception):
+    """
+    A header whose clang parse reported an Error or Fatal diagnostic.
+
+    Raised by PxdGen._parse_file_write_direct before anything is written
+    for the header; the diagnostics themselves are already on stderr.
+    Picklable (one string argument), so it crosses the worker pool.
+    """
+
+
+def _write_files(files):
+    """
+    Write a header's output files all or nothing.
+
+    Each text goes to a temporary file next to its target, which then
+    replaces the target (os.replace). If any step raises, the temporaries
+    and the targets already replaced by this call are removed before the
+    exception propagates, so no partial or partial-set output is left.
+
+    @param files: [(path, text)] in write order.
+    """
+    staged = []
+    done = []
+    try:
+        for path, text in files:
+            directory = os.path.dirname(path)
+            if directory and not os.path.isdir(directory):
+                os.makedirs(directory, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            staged.append(tmp)
+            with open(tmp, "w") as f:
+                f.write(text)
+        for (path, _), tmp in zip(files, staged):
+            os.replace(tmp, path)
+            done.append(path)
+    except BaseException:
+        for p in staged[len(done):] + done:
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        raise
 
 
 def _mp_context():
@@ -157,7 +202,12 @@ class PxdGen:
         """
         Run the program with parameters supplied in constructor.
 
-        @return: None.
+        A header whose parse reports a clang Error or Fatal diagnostic, or
+        whose processing raises, gets no pxd and no stdout output; the
+        other headers are still handled (all of them, or with -f safe only
+        those started before the first failure).
+
+        @return: 0 if every header succeeded, 1 otherwise.
         """
         if self.opts.recursive and FLAG_EXTRA_DECLS in self.flags:
             exit(f"Recursion (-r) and extra declarations (-f{FLAG_EXTRA_DECLS}) should not be enabled simultaneously")
@@ -197,30 +247,52 @@ class PxdGen:
         search_paths = sorted(set(search_paths), reverse=True)
 
         namespace_aggregator = {}
+        # Headers that failed: a clang Error/Fatal diagnostic or a per-file
+        # exception. No pxd is written for them, and the run reports a
+        # non-zero status once every other header has been handled.
+        failed = []
+        safe = FLAG_ERROR_EXIT in self.flags
 
         def merge(file, get_result):
+            """
+            Merge one header's aggregator lines; record a failure.
+
+            @return: True if the header succeeded.
+            """
             try:
                 # Each worker returns aggregator info for the namespaces in that file
                 per_file_agg = get_result()
-                # Merge aggregator lines into our global aggregator
-                for ns, lines in per_file_agg.items():
-                    if ns not in namespace_aggregator:
-                        namespace_aggregator[ns] = set()
-                    namespace_aggregator[ns].update(lines)
+            except HeaderFailed as exc:
+                failed.append(file)
+                px_log(f"Failed: {file}: {exc}; no pxd written")
+                return False
             except Exception as exc:
+                failed.append(file)
                 import traceback
                 traceback.print_exception(type(exc), exc, exc.__traceback__)
                 px_log(f"Error: file={file}, exc={exc}")
+                return False
+            # Merge aggregator lines into our global aggregator
+            for ns, lines in per_file_agg.items():
+                if ns not in namespace_aggregator:
+                    namespace_aggregator[ns] = set()
+                namespace_aggregator[ns].update(lines)
+            return True
+
+        # -f safe: stop at the first failed header. Headers not yet started
+        # are not parsed; with a pool, headers already running finish.
+        skipped = 0
 
         # In-process path for -j 1: no worker processes, so the parent's
         # libclang configuration and extensions apply directly and tests can
-        # call the generator without a process pool. -f safe keeps the pool:
-        # its os._exit(1) on a clang error ends only the worker, and the run
-        # still exits 0, as before the in-process path existed.
-        if self.opts.nproc == 1 and FLAG_ERROR_EXIT not in self.flags:
-            for file in to_parse:
-                merge(file, lambda: self._parse_file_write_direct(
+        # call the generator without a process pool.
+        if self.opts.nproc == 1:
+            for i, file in enumerate(to_parse):
+                ok = merge(file, lambda: self._parse_file_write_direct(
                     file, valid_headers, parse_opts, search_paths))
+                if not ok and safe:
+                    skipped = len(to_parse) - i - 1
+                    break
         else:
             with ProcessPoolExecutor(max_workers=self.opts.nproc,
                                      mp_context=_mp_context(),
@@ -232,7 +304,16 @@ class PxdGen:
                                             file, valid_headers, parse_opts, search_paths)] = file
 
                 for fut in as_completed(futures):
-                    merge(futures[fut], fut.result)
+                    if fut.cancelled():
+                        skipped += 1
+                        continue
+                    if not merge(futures[fut], fut.result) and safe:
+                        for other in futures:
+                            other.cancel()
+
+        if skipped:
+            px_log(f"Stopped at the first failure (-f {FLAG_ERROR_EXIT}): "
+                   f"{skipped} header{'s' if skipped > 1 else ''} not parsed")
 
         # If output is specified, write out __init__.pxd files for each namespace
         if self.opts.output:
@@ -246,9 +327,12 @@ class PxdGen:
                 if not os.path.isdir(out_path):
                     os.makedirs(out_path)
 
-                with open(init_file, 'w') as f:
-                    for line in sorted(lines):
-                        f.write(line + '\n')
+                _write_files([(init_file, "".join(line + '\n' for line in sorted(lines)))])
+
+        if failed:
+            px_log(f"{len(failed)} header{'s' if len(failed) > 1 else ''} failed")
+            return 1
+        return 0
 
     def _parse_file_write_direct(self, file: str, valid_headers: set, parse_opts: int, search_paths: list[str]):
         """
@@ -272,16 +356,24 @@ class PxdGen:
         px_log(f"Parsing {file}...", source="PxdGen")
         tu = index.parse(file, self.clang_args, options=parse_opts)
 
-        # Diagnostics
+        # Diagnostics. Every one is reported; an Error or Fatal fails the
+        # header, which then writes and prints nothing (contract 8).
         aggregator_data = {}
+        errors = 0
         for d in tu.diagnostics:
             if d.severity >= 3:  # Error or Fatal
                 px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
-                if FLAG_ERROR_EXIT in self.flags:
-                    # If we want to abort on error, do so
-                    os._exit(1)  # or raise SystemExit, but be mindful in parallel code
+                errors += 1
             elif d.severity == 2 and self.opts.verbose:
                 px_log(f"{SEVERITY[d.severity]}: {d.location} {d.spelling}", source="Clang")
+        if errors:
+            raise HeaderFailed(f"{errors} clang error{'s' if errors > 1 else ''}")
+
+        # Output is staged and committed only once the whole header has
+        # been processed, so an exception part way leaves no pxd and no
+        # partial stdout for it.
+        pending_files = []
+        stdout_text = StringIO()
 
         # Identify namespaces
         namespaces = utils.find_namespaces(tu.cursor, valid_headers, self.opts.recursive,
@@ -347,12 +439,12 @@ class PxdGen:
                 # but let's still handle it consistently. We'll return empty aggregator lines.
                 # NOTE: Do not sort imports while import order matter for dependant types
                 for imp in imports:
-                    print(imp)
-                print()
+                    print(imp, file=stdout_text)
+                print(file=stdout_text)
                 if FLAG_EXTRA_DECLS in self.flags:
-                    print(fwd_code.getvalue())
-                print(body_code.getvalue())
-                print()
+                    print(fwd_code.getvalue(), file=stdout_text)
+                print(body_code.getvalue(), file=stdout_text)
+                print(file=stdout_text)
                 continue
 
             # Otherwise, we are definitely writing to disk, 
@@ -361,20 +453,13 @@ class PxdGen:
             out_path = os.path.join(self.opts.output, space_name.replace("::", os.path.sep))
             out_file = os.path.join(out_path, pxd_name.replace("-", "_"))
 
-            if not os.path.isdir(os.path.dirname(out_file)):
-                os.makedirs(os.path.dirname(out_file))
-
-            # Write the .pxd
-            with open(out_file, "w") as f:
-                # NOTE: Do not sort imports while import order matter for dependant types
-                for imp in imports:
-                    f.write(imp + "\n")
-                f.write("\n")
-
-                if FLAG_EXTRA_DECLS in self.flags:
-                    f.write(fwd_code.getvalue() + "\n")
-
-                f.write(body_code.getvalue() + "\n")
+            # Stage the .pxd; it is written after the last namespace.
+            # NOTE: Do not sort imports while import order matter for dependant types
+            text = "".join(imp + "\n" for imp in imports) + "\n"
+            if FLAG_EXTRA_DECLS in self.flags:
+                text += fwd_code.getvalue() + "\n"
+            text += body_code.getvalue() + "\n"
+            pending_files.append((out_file, text))
 
             # Also gather aggregator lines so main process can create __init__.pxd
             # For each namespace, we usually do: 'from {init_import} cimport *'
@@ -384,6 +469,12 @@ class PxdGen:
             agg_line = f"from {init_import} cimport *"
 
             aggregator_data.setdefault(space_name, set()).add(agg_line)
+
+        # Commit: the header succeeded.
+        _write_files(pending_files)
+        if stdout_text.getvalue():
+            sys.stdout.write(stdout_text.getvalue())
+            sys.stdout.flush()
 
         return aggregator_data
 
@@ -470,7 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
                       type=int,
                       default=multiprocessing.cpu_count(),
                       help="Number of parallel processes to use for parsing headers "
-                           "(1 parses in-process, without a worker pool, unless -f safe is set)")
+                           "(1 parses in-process, without a worker pool)")
     argp.add_argument(CLANG_ARG,
                       dest="clang_passthrough",
                       metavar="ARG",
@@ -497,8 +588,12 @@ def main():
     """
     Entry point for PxdGen CLI.
 
-    @return: None
+    A failed header ends the process with exit status 1 (sys.exit, so an
+    in-process caller that ignores the return value still sees it).
+
+    @return: None on success.
     """
     opts = parse_args(sys.argv[1:])
     proc = PxdGen(opts)
-    proc.run()
+    if proc.run():
+        sys.exit(1)

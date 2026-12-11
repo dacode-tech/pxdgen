@@ -47,7 +47,7 @@ PxdGen is a tool which uses Clang to convert C/C++ header files to Cython pxd fi
       -v, --verbose         Print the status of the application to stdout
       -f, --flag FLAGS      Set a flag to further tune the program output
       -j, --nproc NPROC     Number of parallel processes to use for parsing headers (1 parses in-
-                            process, without a worker pool, unless -f safe is set)
+                            process, without a worker pool)
       --clang-arg ARG       Pass ARG to Clang verbatim; repeatable, kept in order and appended after
                             the arguments built from -I/-P/-i/-D/-x. Give each token of a multi-token
                             option separately, e.g. --clang-arg=-isystem --clang-arg=/usr/include
@@ -112,9 +112,22 @@ gets a pxd with an empty `cdef extern` block. A header that is skipped
 (no module path under `-p`/`-P`) reports nothing. Without `-f defines` no
 macro is parsed and nothing is reported.
 
+### Errors and exit status
+
+A header whose Clang parse reports an Error or Fatal diagnostic (a missing
+include, a syntax error) fails: the diagnostic is printed on stderr, no
+pxd is written for it and nothing is printed for it on stdout. An
+exception while processing a header fails it the same way, with the
+traceback on stderr. The other headers are still processed, and the run
+then exits with status 1. A pxd is written to a temporary file and moved
+into place only when its header succeeds, so a failure leaves no partial
+file. With `-f safe` the run stops at the first failed header: headers not
+yet started are not parsed (with `-j` above 1, those already running
+finish).
+
 ### Worker processes
 
-With `-j` above 1, or with `-f safe`, headers are parsed in a process pool.
+With `-j` above 1, headers are parsed in a process pool.
 On Linux the pool uses the `fork` start method, as it did by default before
 Python 3.14. Other platforms keep their default (`spawn` on macOS), and each
 worker repeats the `-L` libclang setup.
