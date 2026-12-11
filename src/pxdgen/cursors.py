@@ -344,7 +344,8 @@ class CCursor:
                 if utils.is_alias_unsupported(d):
                     return True
 
-        return utils.is_typename_unsupported(self.cursor.type)
+        return (utils.is_typename_unsupported(self.cursor.type) or
+                utils.is_int128_unsupported(self.cursor.type))
 
     def lines(self, **kwargs) -> Generator[str, None, None]:
         raise NotImplementedError(f"Abstract method `lines` called in CCursor abstract class with cursor {self.cursor.kind}:{self.cursor.spelling}")
@@ -861,6 +862,7 @@ class Function(CCursor):
         return (
             any(arg.unsupported for arg in self._args) or
             utils.is_typename_unsupported(self.cursor.result_type) or
+            utils.is_int128_unsupported(self.cursor.result_type) or
             super().unsupported
         )
 
@@ -1113,6 +1115,7 @@ class Typedef(CCursor):
     def unsupported(self) -> bool:
         return (
             utils.is_typename_unsupported(self.cursor.underlying_typedef_type) or
+            utils.is_typedef_int128_unsupported(self.cursor.underlying_typedef_type) or
             super().unsupported
         )
 
@@ -1130,6 +1133,12 @@ class Typedef(CCursor):
             return
         if self.unsupported:
             yield f"#  ctypedef {utt.spelling} {self.name}"
+            return
+        base = utils.int128_typedef_base(utt)
+        if base is not None:
+            # Host 128-bit integer (`__int128_t`, `typedef __int128 X`):
+            # the C side keeps naming the typedef (int128_typedef_base).
+            yield f"ctypedef {base} {self.name}"
             return
 
         result = utils.convert_dialect(utils.full_type_repr(utt, self.cursor))

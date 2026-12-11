@@ -291,6 +291,67 @@ def is_typename_unsupported(t: clang.cindex.Type) -> bool:
     )
 
 
+INT128_KINDS = (clang.cindex.TypeKind.INT128, clang.cindex.TypeKind.UINT128)
+
+
+def int128_typedef_base(utt: clang.cindex.Type) -> Optional[str]:
+    """
+    The Cython base type of a typedef whose underlying type is a host
+    128-bit integer (`__int128`, `unsigned __int128`), such as the
+    compiler's builtin `__int128_t`/`__uint128_t` or a header's own
+    `typedef __int128 X;`.
+
+    Cython has no 128-bit integer type.  In a `cdef extern` block a
+    ctypedef only needs the right general kind: the generated C names
+    the typedef itself, so the C compiler keeps its real size,
+    alignment and calling convention, and Cython's integer conversions
+    size themselves with `sizeof` of the typedef.  Only the signedness
+    is chosen here.
+
+    @param utt: The typedef's underlying type, not canonicalized.
+    @return: `long long` or `unsigned long long` (const-qualified as the
+    type is), or None when the type is not a direct 128-bit integer.
+    """
+    if utt.kind not in INT128_KINDS:
+        return None
+    base = "long long" if utt.kind == clang.cindex.TypeKind.INT128 else "unsigned long long"
+    return f"const {base}" if utt.is_const_qualified() else base
+
+
+def is_int128_unsupported(t: clang.cindex.Type) -> bool:
+    """
+    Whether a type spells a host 128-bit integer without a typedef:
+    the type itself, through pointers, references and arrays, or in a
+    function prototype's result or parameters.  Cython cannot name such
+    a type (`'__int128' is not a type identifier`) and a narrower
+    stand-in would truncate the values Cython copies, so the declaration
+    is rejected.  A typedef name is not entered: a typedef of a direct
+    128-bit integer is mapped instead (int128_typedef_base).
+
+    @param t: Clang type.
+    @return: bool.
+    """
+    ut, _ = get_underlying_type(t)
+    if ut.kind in INT128_KINDS:
+        return True
+    if ut.kind == clang.cindex.TypeKind.FUNCTIONPROTO:
+        return is_int128_unsupported(ut.get_result()) or any(
+            is_int128_unsupported(a) for a in ut.argument_types())
+    return False
+
+
+def is_typedef_int128_unsupported(utt: clang.cindex.Type) -> bool:
+    """
+    is_int128_unsupported for a typedef's underlying type: a direct
+    128-bit integer is mapped (int128_typedef_base), anything else
+    spelling one is rejected.
+
+    @param utt: The typedef's underlying type.
+    @return: bool.
+    """
+    return int128_typedef_base(utt) is None and is_int128_unsupported(utt)
+
+
 def is_alias_unsupported(cursor: clang.cindex.Cursor) -> bool:
     """
     Determines whether a declaration is based on a
@@ -303,7 +364,7 @@ def is_alias_unsupported(cursor: clang.cindex.Cursor) -> bool:
     while cursor.kind in TYPEDEF_KINDS:
         utt = cursor.underlying_typedef_type
 
-        if is_typename_unsupported(utt):
+        if is_typename_unsupported(utt) or is_typedef_int128_unsupported(utt):
             return True
 
         cursor = utt.get_declaration()
