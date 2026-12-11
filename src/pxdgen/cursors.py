@@ -1778,8 +1778,14 @@ def classify_leaf(file: Optional[str], kind: clang.cindex.CursorKind, std_import
     record declared, without members, in the main header (`struct X;`).
     Before U89 any declaration in a parsed non-main header was Imported 3,
     unreachable since the scope is the main header (U88).
+
+    Imported 3 is a standard-library declaration outside the scope.  A
+    declaration in the scope is the namespace's own even when its name is
+    a standard one (`struct tm;`, `typedef int sig_atomic_t;`): it is
+    declared locally (Forward_Decl 3 for a record, the namespace's own
+    rendering otherwise), never imported (qemu:U102).
     """
-    if std_import:
+    if std_import and file not in valid:
         return Classification(RequirementMode.STD_IMPORT, 'Imported 3')
     if kind in ANON_KINDS and file in valid:
         return Classification(forward_mode(kind), 'Forward_Decl 3')

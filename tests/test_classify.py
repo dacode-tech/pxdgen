@@ -813,6 +813,11 @@ class ClassifyPure(unittest.TestCase):
         self.assertEqual(f(self.MAIN, K.UNION_DECL), (M.FORWARD_OPAQUE, "Forward_Decl 3"))
         self.assertIsNone(f(self.MAIN, K.FUNCTION_DECL))
         self.assertIsNone(f("/x/o.h"))
+        # U102: a standard-library name declared in the scope is the
+        # namespace's own declaration, never an import.
+        self.assertEqual(f(self.MAIN, K.STRUCT_DECL, True), (M.FORWARD_OPAQUE, "Forward_Decl 3"))
+        self.assertIsNone(f(self.MAIN, K.TYPEDEF_DECL, True))
+        self.assertEqual(f(None, K.TYPEDEF_DECL, True), (M.STD_IMPORT, "Imported 3"))
 
     def test_finish(self):
         # U89: `utt_file` and `main` are gone with the sibling Imported 2
