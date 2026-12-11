@@ -26,6 +26,12 @@ The guards: a name the namespace already declares (the U54 closure's
 gets no libc cimport beside it, and a header with a module path keeps its
 cimport from its own pxd.
 
+A pointer typedef forwarded from a parsed sibling that has a module path
+(`typedef sig_atomic_t *counter_p;` beside `typedef int sig_atomic_t;`,
+qemu:U147) resolves the import against its importer in the same file:
+get_import_string writes none, and the namespace does not declare the
+name either.  The same libc cimport is written, under the same guards.
+
 Run from anywhere: python tests/test_std_import_decl.py (or
 tests/run_tests.py, which also runs these).
 """
@@ -48,6 +54,27 @@ EXT = os.path.join(CASE_DIR, "ext.h")
 POSITIONS = os.path.join(MOD_DIR, "positions.h")
 DIRECT = os.path.join(MOD_DIR, "direct.h")
 DIAG_DIR = os.path.join(FIXTURES_DIR, "diagnostics")
+SAME_DIR = os.path.join(CASE_DIR, "same_file")
+SAME_MAIN = os.path.join(SAME_DIR, "main.h")
+
+SAME_PXD = """from libc.signal cimport sig_atomic_t as sig_atomic_t
+
+cdef extern from "main.h":
+    ctypedef sig_atomic_t* counter_p
+    void same_file_set(counter_p)
+
+
+"""
+
+SAME_STUB = """# cython: language_level=3
+cimport main as m
+
+def probe():
+    cdef m.sig_atomic_t v = 1
+    cdef m.counter_p p = &v
+    m.same_file_set(p)
+    return (p[0], sizeof(m.counter_p))
+"""
 
 POSITIONS_PXD = """from libc.signal cimport sig_atomic_t as sig_atomic_t
 
@@ -158,6 +185,49 @@ class StdImportDecl(unittest.TestCase):
                 self.assertIn("    ctypedef int sig_atomic_t\n"
                               "    ctypedef sig_atomic_t counter_t\n", pxd)
                 self.assertNotIn("cimport", pxd)
+
+    @staticmethod
+    def same_file(header=SAME_MAIN):
+        return ["-p", SAME_DIR, "-P", SAME_DIR, "-r", "-w",
+                os.path.join(SAME_DIR, "**"), header]
+
+    def test_same_file_pointer_alias_import(self):
+        # qemu:U147.  Before the fix: no import line, and counter_p named
+        # an undeclared sig_atomic_t.  The same-file warning of
+        # get_import_string is kept (stderr only).
+        self.assertEqual(self.generate(self.same_file(), silent=False),
+                         {"main.pxd": SAME_PXD})
+
+    def test_same_file_equals_file_mode(self):
+        self.assertEqual(self.generate(self.same_file(), silent=False),
+                         self.generate(["-p", SAME_DIR, "-P", SAME_DIR,
+                                        SAME_MAIN]))
+
+    def test_same_file_stub_compiles(self):
+        self.compile_stub(self.same_file(), SAME_STUB, SAME_DIR)
+
+    def compile_stub(self, argv, stub, include):
+        cc = next(filter(None, map(shutil.which, ("cc", "gcc"))), None)
+        if not cc:
+            self.skipTest("no cc or gcc on PATH")
+        out = tempfile.mkdtemp(prefix="pxdgen-std-import-decl-cy-")
+        try:
+            self.run_pxdgen(out, argv, silent=False)
+            pyx = os.path.join(out, "use_std_import_decl.pyx")
+            with open(pyx, "w") as f:
+                f.write(stub)
+            target = pyx[:-len(".pyx")] + ".c"
+            cy = subprocess.run([sys.executable, "-m", "cython", "-3",
+                                 "-I", out, "-o", target, pyx],
+                                capture_output=True, text=True, timeout=300)
+            self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
+            c = subprocess.run([cc, "-fsyntax-only", "-I", include,
+                                "-I", sysconfig.get_paths()["include"],
+                                target],
+                               capture_output=True, text=True, timeout=300)
+            self.assertEqual(c.returncode, 0, c.stdout + c.stderr)
+        finally:
+            shutil.rmtree(out)
 
     def test_stub_compiles(self):
         cc = next(filter(None, map(shutil.which, ("cc", "gcc"))), None)

@@ -1501,6 +1501,21 @@ class Namespace:
 
         return base + namespace
 
+    def _std_import_allowed(self, t: CCursor, packed: bool) -> bool:
+        """
+        The guards shared by the libc/libcpp fallbacks for a standard
+        import declared in a parsed header (qemu:U103, qemu:U147).
+
+        Not when the namespace already declares the name (a forward,
+        such as the Forward_Decl 2.2 alias of the U54 closure): declared
+        or cimported, never both.  Not for the main header's own
+        declarations (qemu:U102), nor in the packed `-r` mode without a
+        whitelist, where get_import_string writes no same-namespace
+        import.
+        """
+        return not (t in self.forward_declarations
+                    or t.file == self.main_header or packed)
+
     def _std_without_module(self, t: CCursor, packed: bool) -> bool:
         """
         Whether the standard-library import `t`, declared in a parsed
@@ -1514,17 +1529,9 @@ class Namespace:
         struct field or variable naming the type leaves Cython an unknown
         identifier.  File mode cimports the same declaration from libc
         (D15: a `-r`/`-w` run declares what file mode declares), so this
-        one does too.
-
-        Not when the namespace already declares it (a forward, such as
-        the Forward_Decl 2.2 alias of the U54 closure): declared or
-        cimported, never both.  Not for the main header's own
-        declarations (qemu:U102), nor in the packed `-r` mode without a
-        whitelist, where get_import_string writes no same-namespace
-        import; both are unchanged.
+        one does too, under the guards of _std_import_allowed.
         """
-        if (t in self.forward_declarations or t.file == self.main_header
-                or packed):
+        if not self._std_import_allowed(t, packed):
             return False
         try:
             utils.get_module_path_from_file(t.cursor.location.file.name, self.search_paths)
@@ -1551,15 +1558,26 @@ class Namespace:
             child = req.parent
             # Handle if import should be done via libc/libcpp
             stdpath = STD_IMPORTS.get(t.address)
+            std_import = (None if stdpath is None else
+                          f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}")
             if stdpath is not None and (t.file not in self.valid_headers
                                         or self._std_without_module(t, packed)):
-                result[f"from {stdpath} cimport {t.name} as {t.address.replace('::', '_')}"] = None
+                result[std_import] = None
                 continue
 
             default = self.main_header if self.recursive else None
             # print(child, t.cursor, t.address)
             res = utils.get_import_string(child, t.cursor, packed, self.search_paths, default)
             # print(child.location, child.spelling, "[", t.file, "]", res)
+
+            if res is None and std_import is not None and self._std_import_allowed(t, packed):
+                # qemu:U147: the importer is a closure-forwarded typedef
+                # in the same parsed header (`typedef sig_atomic_t
+                # *counter_p;` beside `typedef int sig_atomic_t;`), so
+                # get_import_string writes no import, yet the namespace
+                # does not declare the name either.  File mode cimports
+                # it from libc (D15), so this does too.
+                res = std_import
 
             if res is not None:
                 result[res] = None
