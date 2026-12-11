@@ -11,10 +11,20 @@ Environment (each overrides tests/configuration.ini):
   PXDGEN_TEST_INCLUDE   extra include directories, os.pathsep separated
                         (for example the clang resource include directory)
 
+When no include directory is configured (PXDGEN_TEST_INCLUDE unset or
+empty and configuration.ini `include` empty) and a libclang directory is,
+the clang resource include directory next to libclang
+(`<libclang dir>/clang/<version>/include`) is added, if it exists. A
+libclang loaded through the Python bindings does not find it by itself,
+so without it every header that reaches <stddef.h> fails with a Fatal
+diagnostic and, since F8b, gets no pxd.
+
 The Python bindings (`clang.cindex`) must match the libclang version and
 be importable, for example through PYTHONPATH.
 """
+import glob
 import os
+import re
 import sys
 from argparse import Namespace
 from configparser import ConfigParser
@@ -41,7 +51,27 @@ def _config():
     include = os.environ.get("PXDGEN_TEST_INCLUDE", section.get("include", ""))
     search = section.get("search_path", "")
     split = (lambda v: [p for p in v.split(os.pathsep) if p])
-    return library, split(include), split(search)
+    include = split(include)
+    if not include and library:
+        include = _resource_include(library)
+    return library, include, split(search)
+
+
+def _resource_include(library):
+    """
+    The clang resource include directory shipped beside libclang.
+
+    @param library: The directory containing libclang.
+    @return: [directory] for the highest `clang/<version>/include` that
+             exists under it, or [] if there is none.
+    """
+    def version(path):
+        name = os.path.basename(os.path.dirname(path))
+        return [int(n) for n in re.findall(r"\d+", name)]
+
+    found = [d for d in glob.glob(os.path.join(library, "clang", "*", "include"))
+             if os.path.isdir(d)]
+    return [max(found, key=version)] if found else []
 
 
 LIBCLANG_PATH, EXTRA_INCLUDE, SEARCH_PATH = _config()

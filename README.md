@@ -121,9 +121,11 @@ exception while processing a header fails it the same way, with the
 traceback on stderr. The other headers are still processed, and the run
 then exits with status 1. A pxd is written to a temporary file and moved
 into place only when its header succeeds, so a failure leaves no partial
-file. With `-f safe` the run stops at the first failed header: headers not
-yet started are not parsed (with `-j` above 1, those already running
-finish).
+file. With `-f safe` and `-j 1` the run stops at the first failed header
+and the remaining headers are not parsed. With a pool (`-j` above 1) every
+header is normally dispatched to the workers up front: those finish and
+write their own pxds, and only work still queued is cancelled. Either way
+the failed header gets no pxd and the run exits with status 1.
 
 ### Worker processes
 
@@ -142,6 +144,10 @@ The suite needs libclang and Python bindings of the same version, and Cython:
     python tests/run_tests.py
 
 `PXDGEN_LIBCLANG_PATH` and `PXDGEN_TEST_INCLUDE` override `library` and
-`include` in `tests/configuration.ini`. `tests/test_clang_args.py` runs the
+`include` in `tests/configuration.ini`. When no include directory is
+configured, the clang resource include directory beside libclang
+(`<libclang dir>/clang/<version>/include`) is used if it exists, so
+`PXDGEN_TEST_INCLUDE` is needed only for another layout;
+`TestHarnessIncludes` fails if `<stddef.h>` still does not resolve. `tests/test_clang_args.py` runs the
 argument tests alone. The `openssl` and `eigen` cases are skipped unless
 those trees are checked out under `tests/`.

@@ -204,8 +204,9 @@ class PxdGen:
 
         A header whose parse reports a clang Error or Fatal diagnostic, or
         whose processing raises, gets no pxd and no stdout output; the
-        other headers are still handled (all of them, or with -f safe only
-        those started before the first failure).
+        other headers are still handled (all of them; with -f safe and -j 1
+        none after the first failure, with a pool all already dispatched,
+        normally every header).
 
         @return: 0 if every header succeeded, 1 otherwise.
         """
@@ -279,8 +280,10 @@ class PxdGen:
                 namespace_aggregator[ns].update(lines)
             return True
 
-        # -f safe: stop at the first failed header. Headers not yet started
-        # are not parsed; with a pool, headers already running finish.
+        # -f safe: stop at the first failed header. In process (-j 1) the
+        # remaining headers are not parsed. The pool normally has every
+        # header dispatched already: those finish and write their pxds, and
+        # only futures still queued are cancelled.
         skipped = 0
 
         # In-process path for -j 1: no worker processes, so the parent's

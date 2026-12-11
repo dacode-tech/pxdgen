@@ -78,6 +78,28 @@ DEFECT_B1 = "B1: C++ template parameter rendering raises NotImplementedError"
 DEFECT_B2 = "B2: cxml recursive C output lacks cxml_parse_xml and __init__.pxd"
 
 
+class TestHarnessIncludes(unittest.TestCase):
+    """
+    The include directories make_opts provides resolve <stddef.h>.
+
+    Without the clang resource include directory every header reaching
+    <stddef.h> fails with a Fatal diagnostic and, since F8b, gets no pxd;
+    the TestHeaders expected failures would then fail on that instead of
+    on DEFECT_B1/B2. This test is not an expected failure, so a lost
+    resource directory fails loudly here.
+    """
+
+    def test_stddef_resolves(self):
+        out = join(TESTS_DIR, "output", "harness")
+        opts = make_opts(header=join(TESTS_DIR, "fixtures", "harness", "uses_stddef.h"),
+                         relpath=join(TESTS_DIR, "fixtures", "harness"),
+                         output=out, language="c")
+        self.assertEqual(0, PxdGen(opts).run(),
+                         "<stddef.h> not found: set PXDGEN_TEST_INCLUDE to the clang "
+                         "resource include directory")
+        self.assertTrue(isfile(join(out, "uses_stddef.pxd")))
+
+
 class TestHeaders(unittest.TestCase):
     def setUp(self):
         self.opts = make_opts()
