@@ -5,10 +5,18 @@ as its type are declared `const <C type> NAME`, typed like a D14 macro
 (int, or the enum's underlying type when the value does not fit int),
 instead of members of a synthesised `cdef enum pxdgen_anon_toplevel_N`.
 Cython typed an expression on such a member as the synthesised enum, a
-type C does not have, so a `def` returning one failed to compile.  An
-anonymous enum a declaration names, a struct-scope anonymous enum and a
-named enum keep the enum block; a def returning a member of the first
-two still fails to compile (the variable needs the enum; not covered).
+type C does not have, so a `def` returning one failed to compile.
+
+An anonymous enum that a variable or field names (qemu:U108, D24
+amended 2026-12-12, route a) is rendered the same way, and the variable
+or field is declared with the enum's underlying integer type.  That is
+layout-compatible, not type-identical: in C the enum is compatible with
+its underlying type, so `&var` converts cleanly; in C++ it is a distinct
+type, so taking the address or assigning through Cython does not
+compile.  A C++ member enumerator (`S::X`) is commented out as
+unsupported, as is an enum whose underlying type has no Cython spelling.
+A struct-scope anonymous enum nothing names and a named enum keep the
+enum block.
 
 Run from anywhere: python tests/test_anon_enum.py (or tests/run_tests.py,
 which also runs these).
@@ -47,13 +55,11 @@ cdef extern from "regs.h":
     const int E_ONE
     const int E_TWO
     const int E_NEG
-    cdef enum pxdgen_anon_toplevel_0:
-        REF_A = 7
-    pxdgen_anon_toplevel_0 ref_var
-    cdef enum pxdgen_anon_Holder_0:
-        INNER = 5
+    const int REF_A
+    extern unsigned int ref_var
+    const int INNER
     ctypedef struct Holder:
-        pxdgen_anon_Holder_0 kind
+        unsigned int kind
     cdef enum Named:
         NAMED_A = 1
         NAMED_B = 2
@@ -76,6 +82,12 @@ cdef extern from *:
     _Static_assert(R_WIDE_HI_MASK == 0xffffffff00000000ULL, "HI mask");
     _Static_assert(sizeof(R_WIDE_HI_MASK) == 8, "HI mask width");
     _Static_assert(E_NEG == -1, "E_NEG");
+    _Static_assert(REF_A == 7, "REF_A");
+    _Static_assert(INNER == 5, "INNER");
+    _Static_assert(sizeof(ref_var) == sizeof(unsigned int), "ref_var");
+    /* The pxd declares the tag `struct Holder` as `ctypedef struct
+     * Holder`, so the generated C names it bare. */
+    typedef struct Holder Holder;
     \"\"\"
 
 def a_ctrl():
@@ -89,6 +101,29 @@ def hi_mask():
 
 def e_neg():
     return m.E_NEG
+
+def ref_a():
+    return m.REF_A
+
+def inner():
+    return m.INNER
+
+def ref_var_value():
+    return m.ref_var
+
+def holder_kind():
+    cdef m.Holder h
+    h.kind = m.INNER
+    return h.kind
+
+# The underlying type is the enum's compatible type in C, so the
+# addresses convert without a diagnostic (-Werror below).
+def addresses():
+    cdef m.Holder h
+    h.kind = m.INNER
+    cdef unsigned int* p = &m.ref_var
+    cdef unsigned int* q = &h.kind
+    return p[0] + q[0]
 """
 
 
@@ -121,6 +156,34 @@ class AnonEnumConstants(unittest.TestCase):
         self.assertIn("    const int E_NEG\n", pxd)
         self.assertNotIn("cdef enum pxdgen_anon_toplevel_1", pxd)
 
+    def test_cplusplus_referenced(self):
+        # qemu:U108: a referenced anonymous enum at namespace scope gives
+        # typed constants and an underlying-typed variable in C++ too.  A
+        # struct-scope one's enumerators are members (Holder::INNER), not
+        # namespace-scope names: they are commented out as unsupported,
+        # never declared as file-scope constants.  An underlying type
+        # with no Cython spelling (wchar_t) comments out the constants
+        # and the variable instead of a synthesised enum.
+        out = tempfile.mkdtemp(prefix="pxdgen-anon-enum-")
+        try:
+            pxd = self.generate(out, "c++")["regs.pxd"]
+        finally:
+            shutil.rmtree(out)
+        self.assertNotIn("pxdgen_anon_", pxd)
+        self.assertIn("    const unsigned int REF_A\n", pxd)
+        self.assertIn("    extern unsigned int ref_var\n", pxd)
+        self.assertIn("    # pxdgen: unsupported: C++ member enumerators of "
+                      "Holder cannot be declared at namespace scope\n"
+                      "    #  const unsigned int INNER\n"
+                      "    ctypedef struct Holder:\n"
+                      "        unsigned int kind\n", pxd)
+        self.assertNotIn("    const unsigned int INNER\n", pxd)
+        self.assertIn("    # pxdgen: unsupported: anonymous enum underlying "
+                      "type wchar_t has no Cython spelling\n"
+                      "    #  W_A = 1\n", pxd)
+        self.assertIn("    #  wchar_t wide_var\n", pxd)
+        self.assertNotIn("    const wchar_t W_A", pxd)
+
     def test_def_return_compiles(self):
         cc = next(filter(None, map(shutil.which, ("cc", "gcc"))), None)
         if not cc:
@@ -136,7 +199,9 @@ class AnonEnumConstants(unittest.TestCase):
                                  "-I", out, "-o", target, pyx],
                                 capture_output=True, text=True, timeout=300)
             self.assertEqual(cy.returncode, 0, cy.stdout + cy.stderr)
-            c = subprocess.run([cc, "-fsyntax-only", "-I", ENUM_DIR,
+            c = subprocess.run([cc, "-fsyntax-only",
+                                "-Werror=incompatible-pointer-types",
+                                "-Werror=pointer-sign", "-I", ENUM_DIR,
                                 "-I", sysconfig.get_paths()["include"],
                                 target],
                                capture_output=True, text=True, timeout=300)

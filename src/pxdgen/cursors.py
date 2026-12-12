@@ -115,17 +115,30 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     # `const <C type> NAME`, not members of a synthesised
     # `cdef enum pxdgen_anon_<name>_<i>`: Cython would type an
     # expression on such a constant as that enum, a name C does not
-    # have.  An anonymous enum that a declaration names as its type keeps
-    # the synthesised enum, which the declaration needs.
+    # have.
+    #
+    # qemu:U108 (D24, amended 2026-12-12, route a): an anonymous enum
+    # that a variable or field names, here or at struct scope, gets the
+    # same constants, and the declaration naming it takes the enum's
+    # underlying integer type (referenced_types).  When the constants or
+    # the underlying type have no builtin spelling, or the enumerators
+    # are C++ members (`S::X`) that a namespace-level constant would
+    # misname, the constants are commented out as unsupported instead.
+    # A struct-scope anonymous enum that nothing names keeps the enum
+    # block, as before.
     enum_constants = {}
-    if not restrict:
-        named = [utils.get_underlying_type(child.cursor.type)[0].get_declaration()
-                 for child in children if isinstance(child, DataType)]
-        for decl in anonymous_decls:
-            if isinstance(decl, Enumeration) and not any(decl == n for n in named):
-                consts = decl.constant_lines()
-                if consts is not None:
-                    enum_constants[decl] = consts
+    referenced_types = {}
+    named = [utils.get_underlying_type(child.cursor.type)[0].get_declaration()
+             for child in children if isinstance(child, DataType)]
+    for decl in anonymous_decls:
+        if not isinstance(decl, Enumeration):
+            continue
+        if any(decl == n for n in named):
+            enum_constants[decl], referenced_types[decl] = decl.referenced_lines()
+        elif not restrict:
+            consts = decl.constant_lines()
+            if consts is not None:
+                enum_constants[decl] = consts
     emitted = anonymous_decls
     anonymous_decls = [d for d in anonymous_decls if d not in enum_constants]
 
@@ -171,6 +184,18 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
         if isinstance(child, DataType):
             ut, token = utils.get_underlying_type(child.cursor.type)
             decl = ut.get_declaration()
+
+            referenced = next((d for d in referenced_types if d == decl), None)
+            if referenced is not None:
+                ctype = referenced_types[referenced]
+                if ctype is None:
+                    # No builtin spelling (Enumeration.referenced_lines).
+                    base = decl.enum_type.get_canonical().spelling
+                    yield TAB + f"#  {base}{token} {child.name}"
+                    count -= 1
+                else:
+                    yield TAB + child.retyped_declaration(ctype, token)
+                continue
 
             try:
                 ind = anonymous_decls.index(decl)
@@ -436,6 +461,31 @@ class DataType(CCursor):
 
         name, as_name = utils.rename_keywords(self.name)
         return f"{utils.convert_dialect(typename)} {name}{suffix}{as_name}"
+
+    def retyped_declaration(self, base: str, token: str) -> str:
+        """
+        This declaration with its type replaced by `base` wrapped in the
+        pointer/array `token` of get_underlying_type (qemu:U108): the
+        underlying integer type of the anonymous enum the declaration
+        names, spelled like a declaration of that type.
+
+        @param base : The Cython base type, e.g. `unsigned int`.
+        @param token: The pointer/array token, e.g. `*` or `[3]`.
+        @return: Cython syntax str.
+        """
+        typename = base + token
+        if self.cursor.kind == clang.cindex.CursorKind.VAR_DECL:
+            typename = f"extern {typename}"
+
+        suffix = ''
+        ob = typename.find('[')
+
+        if ob != -1:
+            suffix = typename[ob:]
+            typename = typename[:ob].strip()
+
+        name, as_name = utils.rename_keywords(self.name)
+        return f"{typename} {name}{suffix}{as_name}"
 
     @property
     def typename(self) -> str:
@@ -1038,6 +1088,47 @@ class Enumeration(CCursor):
                 return None
             lines.append(f"const {ctype} {child.spelling}")
         return lines or None
+
+    def referenced_lines(self) -> Tuple[List[str], Optional[str]]:
+        """
+        The rendering of an anonymous enum that a variable or field names
+        (qemu:U108, D24 amended 2026-12-12, route a).
+
+        The enum is not declared: Cython would write its synthesised
+        `pxdgen_anon_` name into C, which has no such type.  Its
+        constants are declared as constant_lines() gives them, and the
+        declaration naming the enum takes its underlying integer type,
+        the second element.  That type has the enum's size and, in C,
+        is its compatible type, so `&var` converts to a pointer to it;
+        in C++ the enum is a distinct type and the address or an
+        assignment through it does not compile.
+
+        Commented out as unsupported instead, with no underlying type
+        returned when the underlying or an enumerator type has no builtin
+        spelling: the declaration is commented out too.  When the enum
+        is a C++ member (its semantic parent is a C++ record), the
+        enumerators are `S::X`, not namespace-scope names: the constants
+        are commented out and the declaration keeps the underlying type.
+
+        @return: (lines, Cython underlying type or None).
+        """
+        underlying = self.cursor.enum_type.get_canonical()
+        ctype = Macro.cython_type(underlying)
+        consts = self.constant_lines()
+        if ctype is None or consts is None:
+            lines = [f"# pxdgen: unsupported: anonymous enum underlying type "
+                     f"{underlying.spelling} has no Cython spelling"]
+            lines += ["#  " + line for line in self.members()]
+            return lines, None
+        parent = self.cursor.semantic_parent
+        if (parent is not None and parent.kind in ANON_KINDS
+                and parent.language == clang.cindex.LanguageKind.C_PLUS_PLUS):
+            owner = "an anonymous record" if utils.is_anonymous(parent) else parent.spelling
+            lines = [f"# pxdgen: unsupported: C++ member enumerators of "
+                     f"{owner} cannot be declared at namespace scope"]
+            lines += ["#  " + line for line in consts]
+            return lines, ctype
+        return consts, ctype
 
     @staticmethod
     def iterate(cursor: clang.cindex.Cursor) -> Generator[Tuple[clang.cindex.CursorKind, str, int], None, None]:

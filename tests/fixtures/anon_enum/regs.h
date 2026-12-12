@@ -1,6 +1,8 @@
 /* Anonymous enum constants (qemu:U64, D24 amended): the REG32/FIELD
  * expansion shape.  A namespace-level anonymous enum that no
- * declaration names is emitted as typed constants; see test_anon_enum. */
+ * declaration names is emitted as typed constants; one that a variable
+ * or field names (qemu:U108) too, the declaration taking the enum's
+ * underlying integer type; see test_anon_enum. */
 #ifndef REGS_H
 #define REGS_H
 
@@ -23,5 +25,9 @@ enum { E_ONE, E_TWO, E_NEG = -1 };
 enum { REF_A = 7 } ref_var;
 struct Holder { enum { INNER = 5 } kind; };
 enum Named { NAMED_A = 1, NAMED_B = 2 };
+#ifdef __cplusplus
+/* An underlying type with no Cython spelling (qemu:U108). */
+enum : wchar_t { W_A = 1 } wide_var;
+#endif
 
 #endif
