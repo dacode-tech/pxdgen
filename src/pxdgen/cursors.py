@@ -224,6 +224,19 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
             if found:
                 continue
 
+        if (restrict and child.cursor.kind in ANON_KINDS
+                and utils.is_member_tag_unsupported(child.cursor)):
+            # A C++ member type of a struct or union: Cython cannot nest
+            # its declaration there; the declarations naming it are
+            # commented out too (is_typename_unsupported).
+            yield TAB + (f"# pxdgen: unsupported: C++ member type "
+                         f"{child.cursor.type.spelling} cannot be declared "
+                         f"inside a Cython struct or union")
+            for line in child.lines(typedef=True):
+                yield TAB + "#  " + line
+            count -= 1
+            continue
+
         for i, line in enumerate(child.lines(typedef=True)):
             commented = line.strip().startswith('#')
             if restrict and isinstance(child, Function) and child.is_static_method:
@@ -1055,6 +1068,9 @@ class Union(CCursor):
         self._children = list()
 
         for child in cursor.get_children():
+            if utils.is_hoisted_tag(child):
+                # Declared by the namespace (qemu:U148).
+                continue
             if (child.kind == clang.cindex.CursorKind.FIELD_DECL and child.spelling) or child.kind in ANON_KINDS:
                 self._children.append(specialize(child))
 
@@ -1202,7 +1218,9 @@ class Struct(CCursor):
                     child.access_specifier == clang.cindex.AccessSpecifier.PRIVATE or
                     child.kind not in Struct.INSTANCE_TYPES or
                     utils.is_extra_decl(child) or
-                    (child.kind not in ANON_KINDS and not child.spelling)
+                    (child.kind not in ANON_KINDS and not child.spelling) or
+                    # Declared by the namespace (qemu:U148).
+                    utils.is_hoisted_tag(child)
             ):
                 continue
             self._children.append(specialize(child))
@@ -1307,6 +1325,14 @@ class Namespace:
                 if not self._child_filter(children):
                     continue
                 if os.path.abspath(children.location.file.name) == self.main_header:
+                    # qemu:U148: a C record or enum definition nested in
+                    # this record belongs to the namespace; it is declared
+                    # here, before the record whose fields name it.
+                    if children.kind in ANON_KINDS and children.is_definition():
+                        for nested in utils.hoisted_tags(children):
+                            if (self._child_filter(nested) and
+                                    os.path.abspath(nested.location.file.name) == self.main_header):
+                                self.children[nested] = None
                     self.children[children] = None
 
         if verbose:

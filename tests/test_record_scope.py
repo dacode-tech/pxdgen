@@ -9,8 +9,9 @@ module attribute (`'S' is not a cimported module`).  QEMU's
 found it; the 2025 `MachineState.NVDIMMState` hand edit is the same
 shape.
 
-A nested record definition keeps its lexical parent (it is emitted
-nested); this suite does not cover it.  A bare tag still renders as
+A named record definition nested in a record body is hoisted to the
+enclosing scope in C and kept as a member type in C++; test_nested_record
+covers it (qemu:U138, qemu:U148).  A bare tag still renders as
 `ctypedef struct X`, so C code that names X itself needs qemu:U92; the
 stub below names only the typedef'd Holder.
 

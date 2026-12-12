@@ -94,27 +94,109 @@ def find_namespaces(cursor: clang.cindex.Cursor, valid_headers: set, recursive: 
 def scope_parent(cursor: clang.cindex.Cursor) -> Optional[clang.cindex.Cursor]:
     """
     The cursor whose scope names a declaration: its lexical parent,
-    except for a record/enum tag declaration that is not a definition
-    and that a struct, class or union only contains lexically.
+    except for a record/enum tag that a struct, class or union only
+    contains lexically.
 
     An elaborated `struct X *` that first declares X inside a record
     body (`struct S { struct X *p; };`) has S as its lexical parent but
     declares X in the enclosing scope: the translation unit in C, the
     nearest enclosing namespace in C++.  Clang records that scope as
     the semantic parent, so the tag resolves there and is never dotted
-    through S (`S.X`).  A nested definition keeps its lexical parent,
-    which is where the generator emits it.
+    through S (`S.X`).
+
+    A C definition nested in a record body (`struct S { struct X {...}
+    x; };`) is the same case (qemu:U148): C puts the tag X in the
+    enclosing scope, clang makes the translation unit its semantic
+    parent, and the generator hoists the definition there
+    (hoisted_tags).  A C++ member type (`S::X`) has the record as both
+    parents and keeps it.
 
     @param cursor: Clang cursor.
     @return: The parent cursor, or None.
     """
     lexical = cursor.lexical_parent
     if (lexical is not None and cursor.kind in ANON_KINDS
-            and lexical.kind in ANON_KINDS and not cursor.is_definition()):
+            and lexical.kind in ANON_KINDS):
         semantic = cursor.semantic_parent
         if semantic is not None and semantic != lexical:
             return semantic
     return lexical
+
+
+def is_hoisted_tag(cursor: clang.cindex.Cursor) -> bool:
+    """
+    Whether a cursor is a named record/enum definition nested in a
+    record body whose tag belongs to an enclosing scope (qemu:U148).
+
+    C puts the tag of `struct S { struct X {...} x; };` in the scope
+    enclosing S, and clang records that scope as X's semantic parent.
+    Cython cannot nest a declaration in a struct or union body, so the
+    generator emits X at the namespace level, before the record that
+    contains it, and names it `X`.  A C++ member type has the record as
+    its semantic parent and is not hoisted; an anonymous record keeps
+    its `pxdgen_anon_` declaration.
+
+    @param cursor: Clang cursor.
+    @return: bool.
+    """
+    if cursor.kind not in ANON_KINDS or not cursor.is_definition():
+        return False
+    if is_anonymous(cursor):
+        return False
+    lexical = cursor.lexical_parent
+    if lexical is None or lexical.kind not in ANON_KINDS:
+        return False
+    semantic = cursor.semantic_parent
+    return semantic is not None and semantic != lexical
+
+
+def hoisted_tags(cursor: clang.cindex.Cursor) -> List[clang.cindex.Cursor]:
+    """
+    The hoisted definitions (is_hoisted_tag) nested in a record
+    definition, at any depth and through anonymous records, in the
+    order the namespace declares them: each one after the definitions
+    nested in it, siblings in source order.
+
+    @param cursor: A record cursor.
+    @return: The hoisted definitions, each once.
+    """
+    result = []
+    # Iterative post-order: (cursor, expanded).
+    stack = [(cursor, False)]
+    while stack:
+        current, expanded = stack.pop()
+        if expanded:
+            if current != cursor and is_hoisted_tag(current) and current not in result:
+                result.append(current)
+            continue
+        stack.append((current, True))
+        nested = [c for c in current.get_children()
+                  if c.kind in ANON_KINDS and c.is_definition()]
+        stack.extend((c, False) for c in reversed(nested))
+    return result
+
+
+def is_member_tag_unsupported(cursor: clang.cindex.Cursor) -> bool:
+    """
+    Whether a named record/enum is a C++ member type of a record that
+    the generator renders as a Cython struct or union.
+
+    Cython accepts a nested declaration in a `cppclass` body, named
+    `Outer.Inner`, but not in a struct or union body, and a dotted
+    type through a struct is read as a module attribute.  C++ nested
+    definitions in a struct that is not a cppclass (`struct S { struct
+    X {...} x; };` in C++) are therefore not declared: the definition
+    and every declaration naming the type are commented out.  The C
+    form of the same source is hoisted instead (is_hoisted_tag).
+
+    @param cursor: Clang cursor.
+    @return: bool.
+    """
+    if cursor.kind not in ANON_KINDS or is_anonymous(cursor):
+        return False
+    semantic = cursor.semantic_parent
+    return (semantic is not None and semantic.kind in ANON_KINDS
+            and not is_cppclass(semantic))
 
 
 def containing_space(cursor: clang.cindex.Cursor, pred: Callable) -> str:
@@ -280,12 +362,15 @@ def is_anonymous(cursor: clang.cindex.Cursor) -> bool:
 def is_typename_unsupported(t: clang.cindex.Type) -> bool:
     """
     Whether a type uses any typename references,
-    which are not supported by Cython.
+    which are not supported by Cython, or names a C++ member type that
+    the generator cannot declare (is_member_tag_unsupported).
 
     @param t: Clang type.
     @return: bool.
     """
     ut, _ = get_underlying_type(t)
+    if is_member_tag_unsupported(ut.get_declaration()):
+        return True
     return ut.spelling.startswith("typename ") or re.match(RE_DECLTYPE, ut.spelling) or any(
         is_typename_unsupported(ut.get_template_argument_type(i)) for i in range(ut.get_num_template_arguments())
     )
