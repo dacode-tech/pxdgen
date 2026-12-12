@@ -359,6 +359,48 @@ def is_anonymous(cursor: clang.cindex.Cursor) -> bool:
     return cursor.kind in ANON_KINDS and cursor.is_anonymous()
 
 
+def is_anonymous_member(cursor: clang.cindex.Cursor) -> bool:
+    """
+    Whether a cursor is a C11 anonymous structure or union member
+    (qemu:U154): an unnamed struct or union defined in a C record body
+    without a declarator, `struct S { union { int a; float b; }; };`.
+    C makes its members members of the containing record, so the
+    generator declares them in the parent's body (block).  An anonymous
+    record with a declarator (`struct {...} f;`) is a field type, not a
+    member, and a C++ anonymous union is left as it was.
+
+    @param cursor: Clang cursor.
+    @return: bool.
+    """
+    return (cursor.kind in (clang.cindex.CursorKind.STRUCT_DECL,
+                            clang.cindex.CursorKind.UNION_DECL)
+            and cursor.is_anonymous_record_decl()
+            and cursor.language == clang.cindex.LanguageKind.C)
+
+
+def anonymous_member_names(cursor: clang.cindex.Cursor) -> List[str]:
+    """
+    The names a C11 anonymous member (is_anonymous_member) adds to its
+    containing record: its named fields and, recursively, those of the
+    anonymous members nested in it.
+
+    @param cursor: An anonymous member cursor.
+    @return: The C field names.
+    """
+    names = []
+    stack = [cursor]
+    while stack:
+        current = stack.pop()
+        nested = []
+        for child in current.get_children():
+            if child.kind == clang.cindex.CursorKind.FIELD_DECL and child.spelling:
+                names.append(child.spelling)
+            elif is_anonymous_member(child):
+                nested.append(child)
+        stack.extend(reversed(nested))
+    return names
+
+
 def is_typename_unsupported(t: clang.cindex.Type) -> bool:
     """
     Whether a type uses any typename references,

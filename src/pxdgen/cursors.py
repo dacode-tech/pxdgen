@@ -174,7 +174,41 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     declared_typedefs = list()
     count = 0
 
+    # qemu:U154: the members of a C11 anonymous struct or union member
+    # are members of this record (contract 4).  Its pxdgen_anon_ type
+    # is still declared above; its body lines, which already hold the
+    # members of the anonymous members nested in it, are declared here,
+    # in its place.  A name that would be declared twice, with this
+    # record's own fields or another anonymous member's (Cython
+    # renames keywords: `type` is `_type`), leaves the whole member
+    # commented out as unsupported instead.
+    member_names = {utils.rename_keywords(child.name)[0] for child in children
+                    if isinstance(child, DataType)}
+
     for child in children:
+        if utils.is_anonymous_member(child.cursor) and child in anonymous_decls:
+            anon_name = f"pxdgen_anon_{name}_{anonymous_decls.index(child)}"
+            lines = list(child.lines(name=anon_name, typedef=True))
+            body = lines[lines.index(child.cython_header(True, anon_name)) + 1:]
+            body = [line for line in body if line != TAB + "pass"]
+            names = [utils.rename_keywords(n)[0]
+                     for n in utils.anonymous_member_names(child.cursor)]
+            clash = sorted({n for n in names
+                            if n in member_names or names.count(n) > 1})
+            if clash:
+                kind = "union" if child.cursor.kind == clang.cindex.CursorKind.UNION_DECL else "struct"
+                yield TAB + (f"# pxdgen: unsupported: anonymous {kind} member "
+                             f"{anon_name} not hoisted: {', '.join(clash)} "
+                             f"already declared")
+                for line in body:
+                    yield TAB + "#  " + line.strip()
+                continue
+            member_names.update(names)
+            for line in body:
+                if not line.strip().startswith('#'):
+                    count += 1
+                yield line
+            continue
         if child.anonymous or child.forward:
             continue
         if child.cursor.kind in ANON_KINDS and not child.name:
