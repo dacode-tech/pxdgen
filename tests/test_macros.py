@@ -112,7 +112,7 @@ cdef extern from "types.h":
     cdef enum t_color:
         T_RED = 0
         T_GREEN = 5
-    ctypedef struct t_rec:
+    struct t_rec:
         int a
     extern int t_var
     int t_fn()

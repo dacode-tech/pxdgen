@@ -378,6 +378,52 @@ def is_anonymous_member(cursor: clang.cindex.Cursor) -> bool:
             and cursor.language == clang.cindex.LanguageKind.C)
 
 
+def _same_name_struct_typedefs(tu: clang.cindex.TranslationUnit) -> frozenset:
+    """
+    The names of the file-scope typedefs of a translation unit that
+    alias the struct of the same tag, `typedef struct X X;` (is_bare_tag).
+    Computed once per translation unit and kept on it.
+    """
+    names = getattr(tu, "_pxdgen_same_name_struct_typedefs", None)
+    if names is None:
+        found = set()
+        for c in tu.cursor.get_children():
+            if c.kind != clang.cindex.CursorKind.TYPEDEF_DECL:
+                continue
+            canonical = c.underlying_typedef_type.get_canonical()
+            if canonical.kind != clang.cindex.TypeKind.RECORD:
+                continue
+            decl = canonical.get_declaration()
+            if (decl.kind == clang.cindex.CursorKind.STRUCT_DECL
+                    and decl.spelling == c.spelling):
+                found.add(c.spelling)
+        names = frozenset(found)
+        tu._pxdgen_same_name_struct_typedefs = names
+    return names
+
+
+def is_bare_tag(cursor: clang.cindex.Cursor) -> bool:
+    """
+    Whether a C struct is known by its tag only (qemu:U92): named, and
+    no typedef of the translation unit gives the same name to it.  C
+    has `struct X` but no `X`, so Cython must declare it `struct X:`,
+    which it spells `struct X` in C, and not `ctypedef struct X:`,
+    which it spells `X` (`struct ClockPortInitElem` in
+    include/hw/core/qdev-clock.h).  With `typedef struct X X;` anywhere
+    in the translation unit, before or after the definition, `X` is a
+    C name and the `ctypedef` form stays.  A C++ struct names its own
+    type and is never bare.
+
+    @param cursor: Clang struct cursor.
+    @return: bool.
+    """
+    return (cursor.kind == clang.cindex.CursorKind.STRUCT_DECL
+            and cursor.language == clang.cindex.LanguageKind.C
+            and not cursor.is_anonymous()
+            and bool(cursor.spelling)
+            and cursor.spelling not in _same_name_struct_typedefs(cursor.translation_unit))
+
+
 def anonymous_member_names(cursor: clang.cindex.Cursor) -> List[str]:
     """
     The names a C11 anonymous member (is_anonymous_member) adds to its

@@ -58,7 +58,7 @@ cdef extern from "regs.h":
     const int REF_A
     extern unsigned int ref_var
     const int INNER
-    ctypedef struct Holder:
+    struct Holder:
         unsigned int kind
     cdef enum Named:
         NAMED_A = 1
@@ -85,9 +85,6 @@ cdef extern from *:
     _Static_assert(REF_A == 7, "REF_A");
     _Static_assert(INNER == 5, "INNER");
     _Static_assert(sizeof(ref_var) == sizeof(unsigned int), "ref_var");
-    /* The pxd declares the tag `struct Holder` as `ctypedef struct
-     * Holder`, so the generated C names it bare. */
-    typedef struct Holder Holder;
     \"\"\"
 
 def a_ctrl():

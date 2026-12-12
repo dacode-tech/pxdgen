@@ -51,9 +51,9 @@ cdef extern from "main.h":
     ctypedef struct Isar:
         unsigned int mvfr0
         unsigned long long idregs[4]
-    ctypedef struct Deeper:
+    struct Deeper:
         int d
-    ctypedef struct Deep:
+    struct Deep:
         Deeper deeper
         int e
     cdef union NU:
@@ -62,7 +62,7 @@ cdef extern from "main.h":
     cdef enum Mode:
         MODE_A = 0
         MODE_B = 4
-    ctypedef struct InAnon:
+    struct InAnon:
         int q
     ctypedef struct pxdgen_anon_Outer_0:
         InAnon ia
@@ -77,7 +77,7 @@ cdef extern from "main.h":
         Inner* ip
     # ctypedef Outer Outer
     # ctypedef Inner Inner
-    ctypedef struct Lone:
+    struct Lone:
         int l
     ctypedef struct Bare:
         int b

@@ -4,7 +4,7 @@ cdef extern from "legacy.h":
     int legacy_a(legacy_int_t)
     int legacy_b()
     int legacy_forced()
-    ctypedef struct legacy_s:
+    struct legacy_s:
         legacy_int_t v
 
 

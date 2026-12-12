@@ -14,12 +14,12 @@ header the collector's scope: what it declares, the pxd declares
 locally, and only standard-library declarations are cimported.  A
 declaration in the main header is the namespace's own, whatever its
 name, so it renders like any other: the record as Forward_Decl 3
-(`ctypedef struct tm: pass`, as for `struct foo;`), the typedefs as the
+(`struct tm: pass`, as for `struct foo;`), the typedefs as the
 namespace's own `ctypedef`s, with no cimport.  The same names taken from
 the standard headers keep their libc cimports (the control below).
 
-A bare tag still renders as `ctypedef struct tm`, so C code that names
-tm itself needs qemu:U92; the stub below does not name it.
+A tag with no same-name typedef renders as `struct tm`, which Cython
+spells `struct tm` in C (qemu:U92, test_bare_struct).
 
 Run from anywhere: python tests/test_std_named.py (or tests/run_tests.py,
 which also runs these).
@@ -43,7 +43,7 @@ STD = os.path.join(CASE_DIR, "std.h")
 
 OWN_PXD = """
 cdef extern from "own.h":
-    ctypedef struct tm:
+    struct tm:
         pass
     ctypedef int sig_atomic_t
     ctypedef unsigned int uint32_t

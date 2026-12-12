@@ -1396,6 +1396,11 @@ class Struct(CCursor):
         @param name: The name to use for this header.
         @return: str.
         """
+        # qemu:U92: a C struct with no same-name typedef is `struct X`
+        # in C, never `X`: declared under its own tag, it takes the
+        # non-ctypedef form, which Cython spells `struct X`.
+        if typedef and name == self.cursor.spelling and utils.is_bare_tag(self.cursor):
+            typedef = False
         return "{}{} {}{}:".format(
             "ctypedef " if typedef and not self.is_cppclass else '',
             "cppclass" if self.is_cppclass else "struct",

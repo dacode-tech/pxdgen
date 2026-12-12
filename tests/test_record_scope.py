@@ -11,9 +11,9 @@ shape.
 
 A named record definition nested in a record body is hoisted to the
 enclosing scope in C and kept as a member type in C++; test_nested_record
-covers it (qemu:U138, qemu:U148).  A bare tag still renders as
-`ctypedef struct X`, so C code that names X itself needs qemu:U92; the
-stub below names only the typedef'd Holder.
+covers it (qemu:U138, qemu:U148).  A tag with no same-name typedef
+renders as `struct X` (qemu:U92, test_bare_struct); the stub below names
+only the typedef'd Holder.
 
 Run from anywhere: python tests/test_record_scope.py (or
 tests/run_tests.py, which also runs these).
@@ -36,11 +36,11 @@ HOLDER = os.path.join(SCOPE_DIR, "holder.h")
 
 HOLDER_PXD = """
 cdef extern from "holder.h":
-    ctypedef struct Undef:
+    struct Undef:
         pass
-    ctypedef struct Later:
+    struct Later:
         pass
-    ctypedef struct InUnion:
+    struct InUnion:
         pass
     cdef union pxdgen_anon_Holder_0:
         InUnion* in_union
@@ -51,7 +51,7 @@ cdef extern from "holder.h":
         Later* later
         pxdgen_anon_Holder_0 u
     # ctypedef Holder Holder
-    ctypedef struct Later:
+    struct Later:
         int value
     Undef* holder_undef(Holder*)
 
