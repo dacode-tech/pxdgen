@@ -56,7 +56,7 @@ def specialize(cursor: clang.cindex.Cursor) -> CCursor:
         return CCursor(cursor)
 
 
-def block(children: List[CCursor], name: str, header: str, restrict: bool, namespace: Namespace = None) -> Generator[str, None, None]:
+def block(children: List[CCursor], name: str, header: str, restrict: bool, namespace: Namespace = None, hoist: bool = False) -> Generator[str, None, None]:
     """
     Iterate over the lines of a block type.
 
@@ -65,6 +65,10 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     @param header   : The header of the block to yield.
     @param restrict : A restricted space such as a C struct that must
                       have restricted declarations.
+    @param hoist    : Whether the body is being copied into the parent
+                      record (qemu:U154).  A named field of an anonymous
+                      record type is then marked unsupported: C has no
+                      name for its type (qemu:U155).
     @return         : Generator[str]
     """
     forward_decls = dict()
@@ -188,7 +192,12 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     for child in children:
         if utils.is_anonymous_member(child.cursor) and child in anonymous_decls:
             anon_name = f"pxdgen_anon_{name}_{anonymous_decls.index(child)}"
-            lines = list(child.lines(name=anon_name, typedef=True))
+            # qemu:U155: this is the copy hoisted into the parent, so a
+            # member typed by an anonymous record is marked there rather
+            # than named with a pxdgen_anon_ type C does not have.  The
+            # anonymous type's own declaration keeps the field (block is
+            # called without hoist for it).
+            lines = list(child.lines(name=anon_name, typedef=True, hoist=True))
             body = lines[lines.index(child.cython_header(True, anon_name)) + 1:]
             body = [line for line in body if line != TAB + "pass"]
             names = [utils.rename_keywords(n)[0]
@@ -208,6 +217,24 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
                 if not line.strip().startswith('#'):
                     count += 1
                 yield line
+            continue
+        if (child.anonymous and not child.forward
+                and child in anonymous_decls
+                and child.cursor.kind in ANON_KINDS
+                and child.cursor.is_anonymous_record_decl()
+                and child.cursor.language != clang.cindex.LanguageKind.C):
+            # qemu:U156: a C++ anonymous union or struct member is not
+            # hoisted (contract 4 is C11), but it must not be silently
+            # dropped: mark it and keep its body commented out.
+            kind = "union" if child.cursor.kind == clang.cindex.CursorKind.UNION_DECL else "struct"
+            anon_name = f"pxdgen_anon_{name}_{anonymous_decls.index(child)}"
+            yield TAB + (f"# pxdgen: unsupported: C++ anonymous {kind} "
+                         f"member {anon_name} not hoisted")
+            lines = list(child.lines(name=anon_name, typedef=True))
+            body = lines[lines.index(child.cython_header(True, anon_name)) + 1:]
+            for line in body:
+                if line != TAB + "pass":
+                    yield TAB + "#  " + line.strip()
             continue
         if child.anonymous or child.forward:
             continue
@@ -244,6 +271,15 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
                     token = token[:i]
                 else:
                     suffix = ''
+
+                if hoist and decl.kind in (clang.cindex.CursorKind.STRUCT_DECL,
+                                           clang.cindex.CursorKind.UNION_DECL):
+                    kind = "union" if decl.kind == clang.cindex.CursorKind.UNION_DECL else "struct"
+                    yield TAB + (f"# pxdgen: unsupported: field {child.name} "
+                                 f"has an anonymous {kind} type C cannot name; "
+                                 f"not hoisted")
+                    yield TAB + f"#  pxdgen_anon_{name}_{ind}{token} {child.name}{suffix}"
+                    continue
 
                 yield TAB + f"pxdgen_anon_{name}_{ind}{token} {child.name}{suffix}"
                 continue
@@ -1218,7 +1254,8 @@ class Union(CCursor):
             self._children,
             name,
             Union.cython_header(kwargs.get("typedef", False), name),
-            True
+            True,
+            hoist=kwargs.get("hoist", False)
         ):
             yield line
 
@@ -1384,7 +1421,8 @@ class Struct(CCursor):
             self._children,
             name,
             self.cython_header(kwargs.get("typedef", False), name),
-            True
+            True,
+            hoist=kwargs.get("hoist", False)
         ):
             yield line
 
