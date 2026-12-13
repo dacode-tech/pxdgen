@@ -1202,7 +1202,9 @@ class Enumeration(CCursor):
                        name    : str  - The name to use for this declaration.
         @return: Generator over lines.
         """
-        yield Enumeration.cython_header(kwargs.get("typedef", False), kwargs.get("name", self.name))
+        name = kwargs.get("name", self.name)
+        yield Enumeration.cython_header(kwargs.get("typedef", False), name,
+                                        ctypedef=self._names_typedef(name))
 
         if kwargs.get("mode") in FORWARD_MODES:
             yield TAB + "pass"
@@ -1305,15 +1307,26 @@ class Enumeration(CCursor):
             if child.kind == clang.cindex.CursorKind.ENUM_CONSTANT_DECL:
                 yield child.kind, child.spelling, child.enum_value
 
+    def _names_typedef(self, name: str) -> bool:
+        # qemu:U160: an enum with no tag, named by a typedef, is `E` in
+        # C, never `enum E`: declared under the typedef name, it takes
+        # the ctypedef form, which Cython spells `E`.
+        return name == self.cursor.spelling and utils.is_typedef_named_anon(self.cursor)
+
     @staticmethod
-    def cython_header(typedef: bool, name: str) -> str:
+    def cython_header(typedef: bool, name: str, ctypedef: bool = False) -> str:
         """
         The Cython header declaration for this enum.
 
         @param typedef: Whether this is a typedef'd enum.
         @param name: The name to use for this declaration.
+        @param ctypedef: Whether C names the enum by the typedef `name`
+                         only (qemu:U160): the ctypedef form, which
+                         Cython spells `name`, not `enum name`.
         @return: str.
         """
+        if ctypedef:
+            return f"ctypedef enum {name}:"
         return f"{'cdef ' if typedef else ''}enum {name}:"
 
 
@@ -1344,7 +1357,9 @@ class Union(CCursor):
         """
         name = kwargs.get("name", self.name)
         cname = kwargs.get("cname")
-        header = Union.cython_header(kwargs.get("typedef", False), name, cname)
+        ctypedef = self._names_typedef(name)
+        header = Union.cython_header(kwargs.get("typedef", False), name, cname,
+                                     ctypedef=ctypedef)
 
         if not self.is_definition or kwargs.get("mode") in FORWARD_MODES:
             yield header
@@ -1357,13 +1372,22 @@ class Union(CCursor):
             header,
             True,
             hoist=kwargs.get("hoist", False),
-            owner=record_owner(self.cursor, name, cname, f"union {name}",
+            # qemu:U167: the owner of a typedef-named union is `U`.
+            owner=record_owner(self.cursor, name, cname,
+                               name if ctypedef else f"union {name}",
                                kwargs.get("owner"))
         ):
             yield line
 
+    def _names_typedef(self, name: str) -> bool:
+        # qemu:U160: a union with no tag, named by a typedef, is `U` in
+        # C, never `union U`: declared under the typedef name, it takes
+        # the ctypedef form, which Cython spells `U`.
+        return name == self.cursor.spelling and utils.is_typedef_named_anon(self.cursor)
+
     @staticmethod
-    def cython_header(typedef: bool, name: str, cname: Optional[str] = None) -> str:
+    def cython_header(typedef: bool, name: str, cname: Optional[str] = None,
+                      ctypedef: bool = False) -> str:
         """
         The Cython header declaration for this union.
 
@@ -1372,10 +1396,15 @@ class Union(CCursor):
         @param cname: The C spelling of the type, quoted after the name
                       (qemu:U161).  It takes the ctypedef form: Cython
                       would spell `cdef union X "c"` as `union c`.
+        @param ctypedef: Whether C names the union by the typedef `name`
+                         only (qemu:U160): the ctypedef form, which
+                         Cython spells `name`, not `union name`.
         @return: str.
         """
         if cname is not None:
             return f'ctypedef union {name} "{cname}":'
+        if ctypedef:
+            return f"ctypedef union {name}:"
         return f"{'cdef ' if typedef else ''}union {name}:"
 
 

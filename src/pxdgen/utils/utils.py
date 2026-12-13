@@ -424,6 +424,53 @@ def is_bare_tag(cursor: clang.cindex.Cursor) -> bool:
             and cursor.spelling not in _same_name_struct_typedefs(cursor.translation_unit))
 
 
+def is_typedef_named_anon(cursor: clang.cindex.Cursor) -> bool:
+    """
+    Whether a C union or enum has no tag and is named by a typedef
+    (qemu:U160): `typedef union { ... } U;`, `typedef enum { ... } E;`.
+    C has `U` and `E` but no `union U` or `enum E`, so Cython must
+    declare it `ctypedef union U:`/`ctypedef enum E:`, which it spells
+    `U`/`E`, and not `cdef union U:`, which it spells `union U`.  A
+    tagged union or enum, with or without a same-name typedef, names
+    `union X`/`enum X` and is not one.  libclang gives such a
+    declaration the typedef name as its spelling and reports it not
+    anonymous; its USR marks the tag kind `UA`/`EA` (clang's
+    USRGenerator: a tag named by `getTypedefNameForAnonDecl`), where a
+    tagged one has `U`/`E`.  C++ is left as it was.
+
+    @param cursor: Clang union or enum cursor.
+    @return: bool.
+    """
+    if (cursor.kind not in (clang.cindex.CursorKind.UNION_DECL,
+                            clang.cindex.CursorKind.ENUM_DECL)
+            or cursor.language != clang.cindex.LanguageKind.C
+            or not cursor.spelling
+            or not _is_c_translation_unit(cursor)):
+        return False
+    parts = cursor.get_usr().rsplit("@", 2)
+    return (len(parts) == 3 and parts[1] in ("UA", "EA")
+            and parts[2] == cursor.spelling)
+
+
+def _is_c_translation_unit(cursor: clang.cindex.Cursor) -> bool:
+    """
+    Whether the translation unit of a cursor is parsed as C, not C++.
+    An enum reports LanguageKind.C in C++ too, so the cursor language
+    cannot tell; the printing policy clang derives from the language
+    options can: it suppresses the tag keyword (`union X` printed `X`)
+    exactly when the language is C++.  Computed once per translation
+    unit and kept on it.
+    """
+    tu = cursor.translation_unit
+    is_c = getattr(tu, "_pxdgen_is_c", None)
+    if is_c is None:
+        policy = clang.cindex.PrintingPolicy.create(cursor)
+        is_c = not policy.get_property(
+            clang.cindex.PrintingPolicyProperty.SuppressTagKeyword)
+        tu._pxdgen_is_c = is_c
+    return is_c
+
+
 def anonymous_member_names(cursor: clang.cindex.Cursor) -> List[str]:
     """
     The names a C11 anonymous member (is_anonymous_member) adds to its
