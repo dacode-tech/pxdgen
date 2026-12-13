@@ -64,7 +64,7 @@ cdef extern from "main.h":
         MODE_B = 4
     struct InAnon:
         int q
-    ctypedef struct pxdgen_anon_Outer_0:
+    ctypedef struct pxdgen_anon_Outer_0 "__typeof__(((Outer *)0)->anon)":
         InAnon ia
     ctypedef struct Outer:
         int a

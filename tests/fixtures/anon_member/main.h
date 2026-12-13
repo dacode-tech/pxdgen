@@ -9,8 +9,21 @@
  * field in each anonymous union: `cdef Two d; return d` failed gcc
  * with `unknown type name` once U154 hoisted the field into Two), an
  * array of an anonymous record inside an anonymous member (ArrAnon),
- * and a control: a named anonymous-typed field directly in a named
- * record (NamedAnon) keeps its `pxdgen_anon_` spelling. */
+ * and a named anonymous-typed field directly in a named record
+ * (NamedAnon).
+ *
+ * qemu:U161 (D31): each of those fields is now declared with its
+ * synthetic type, whose cname names the real C type through
+ * `__typeof__(((Owner *)0)->path)`.  The U162 shapes: an anonymous
+ * union field (NamedAnonU), pointer, pointer-to-pointer,
+ * array-of-pointer and anonymous-union pointer fields in an anonymous
+ * member (PtrAnon), a field promoted through three levels of
+ * anonymous members (Three), a parent whose only member is the
+ * anonymous-typed field (Only), an anonymous field inside an anonymous
+ * field (Nest), a bare struct tag and a union owner (BareAnon, UOwn),
+ * and a pointer to an array of an anonymous record, which no element
+ * path spells and stays marked (PtrArr: its only member, so the body
+ * is `pass`). */
 #ifndef ANON_MEMBER_MAIN_H
 #define ANON_MEMBER_MAIN_H
 typedef struct FxS {
@@ -80,6 +93,74 @@ typedef struct NamedAnon {
         int q;
     } f;
 } NamedAnon;
+typedef struct NamedAnonU {
+    union {
+        int i;
+        float fl;
+    } u;
+} NamedAnonU;
+typedef struct PtrAnon {
+    int k;
+    union {
+        struct {
+            int v;
+        } *pp;
+        struct {
+            int c;
+        } **ppp;
+        struct {
+            int e;
+        } *parr[2];
+        union {
+            int ui;
+            float uf;
+        } *pu;
+    };
+} PtrAnon;
+typedef struct Three {
+    union {
+        struct {
+            union {
+                struct {
+                    int t;
+                } deep;
+                int u3;
+            };
+            int s3;
+        };
+        int z3;
+    };
+} Three;
+typedef struct Only {
+    struct {
+        int v;
+    } only;
+} Only;
+typedef struct Nest {
+    struct {
+        struct {
+            int n;
+        } inner;
+    } out;
+} Nest;
+struct BareAnon {
+    struct {
+        int b;
+    } f;
+};
+typedef union UOwn {
+    struct {
+        int a;
+    } s;
+    int x;
+} UOwn;
+typedef struct PtrArr {
+    struct {
+        int m;
+    } (*pa)[2];
+} PtrArr;
 int anon_member_get(FxS *s, Deep *d, U *u, Clash *c, Two *w,
                     ArrAnon *a, NamedAnon *n);
+int anon_member_more(NamedAnonU *nu, PtrAnon *p, Three *t, Only *o,
+                     Nest *ne, struct BareAnon *b, UOwn *uo, PtrArr *pa);
 #endif

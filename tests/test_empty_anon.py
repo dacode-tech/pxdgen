@@ -31,14 +31,14 @@ MAIN = os.path.join(CASE_DIR, "main.h")
 
 MAIN_PXD = """
 cdef extern from "main.h":
-    ctypedef struct pxdgen_anon_S_0:
+    ctypedef struct pxdgen_anon_S_0 "__typeof__(((S *)0)->end)":
         pass
     ctypedef struct S:
         int a
         pxdgen_anon_S_0 end
         int b
     # ctypedef S S
-    cdef union pxdgen_anon_U_0:
+    ctypedef union pxdgen_anon_U_0 "__typeof__(((union U *)0)->none)":
         pass
     cdef union U:
         int x

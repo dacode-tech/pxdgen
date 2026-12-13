@@ -42,7 +42,7 @@ cdef extern from "holder.h":
         pass
     struct InUnion:
         pass
-    cdef union pxdgen_anon_Holder_0:
+    ctypedef union pxdgen_anon_Holder_0 "__typeof__(((Holder *)0)->u)":
         InUnion* in_union
         long raw
     ctypedef struct Holder:

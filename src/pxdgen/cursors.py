@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import enum
 import os
+import re
 import sys
 import clang.cindex
 from . import utils
@@ -56,7 +57,28 @@ def specialize(cursor: clang.cindex.Cursor) -> CCursor:
         return CCursor(cursor)
 
 
-def block(children: List[CCursor], name: str, header: str, restrict: bool, namespace: Namespace = None, hoist: bool = False) -> Generator[str, None, None]:
+_ANON_FIELD_TOKEN = re.compile(r"\**(?:\[\d*\])*")
+
+
+def anon_field_path(child: "DataType") -> Optional[str]:
+    """
+    The C member path through which a field reaches the element type of
+    its declarator (qemu:U161, D31): `f` for a plain field, `pp[0][0]`
+    for `T **pp`, `ar[0][0]` for `T ar[2][3]`, `pa[0][0]` for `T *pa[3]`;
+    each `[0]` strips one pointer or array level, in any order.
+    None when the declarator has another shape (a pointer to an array,
+    a reference), which is then marked unsupported rather than guessed.
+
+    @param child: The field.
+    @return: str or None.
+    """
+    _, token = utils.get_underlying_type(child.cursor.type)
+    if not child.cursor.spelling or not _ANON_FIELD_TOKEN.fullmatch(token):
+        return None
+    return child.cursor.spelling + "[0]" * (token.count('*') + token.count('['))
+
+
+def block(children: List[CCursor], name: str, header: str, restrict: bool, namespace: Namespace = None, hoist: bool = False, owner: Optional[Tuple[str, str]] = None) -> Generator[str, None, None]:
     """
     Iterate over the lines of a block type.
 
@@ -66,9 +88,17 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     @param restrict : A restricted space such as a C struct that must
                       have restricted declarations.
     @param hoist    : Whether the body is being copied into the parent
-                      record (qemu:U154).  A named field of an anonymous
-                      record type is then marked unsupported: C has no
-                      name for its type (qemu:U155).
+                      record (qemu:U154).
+    @param owner    : For a C record, `(type, prefix)`: the C spelling of
+                      the named record its fields are reached through,
+                      and the member path from that record to this
+                      body, ending in `.` (empty for the record itself;
+                      an anonymous member shares its parent's).  A named
+                      field of an anonymous struct or union type has its
+                      synthetic type declared with the cname
+                      `__typeof__(((type *)0)->prefix field)` (qemu:U161,
+                      D31).  None when the record has no C spelling: such
+                      a field of a C record is then marked unsupported.
     @return         : Generator[str]
     """
     forward_decls = dict()
@@ -146,6 +176,36 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     emitted = anonymous_decls
     anonymous_decls = [d for d in anonymous_decls if d not in enum_constants]
 
+    # qemu:U161 (D31): in a C record, each anonymous struct or union
+    # that a named field declares is given the cname naming its real C
+    # type, `__typeof__(((Owner *)0)->path)`, where Owner is the named
+    # record the field is reached through (a field of a C11 anonymous
+    # member is promoted to it) and path the member path to the
+    # declarator's element type.  The anonymous record's own fields are
+    # reached through that path in turn.  A record with no owner
+    # spelling, or a declarator anon_field_path cannot spell, leaves the
+    # map without the declaration: the fields naming it are marked
+    # unsupported instead, so no pxdgen_anon_ name reaches C.
+    anon_cnames = {}
+    if restrict and owner is not None:
+        for child in children:
+            if not isinstance(child, DataType):
+                continue
+            decl = utils.get_underlying_type(child.cursor.type)[0].get_declaration()
+            if (decl.kind not in (clang.cindex.CursorKind.STRUCT_DECL,
+                                  clang.cindex.CursorKind.UNION_DECL)
+                    or decl.language != clang.cindex.LanguageKind.C):
+                continue
+            anon = next((d for d in anonymous_decls if d == decl), None)
+            if anon is None or anon in anon_cnames:
+                continue
+            path = anon_field_path(child)
+            if path is None:
+                continue
+            path = owner[1] + path
+            anon_cnames[anon] = (f"__typeof__((({owner[0]} *)0)->{path})",
+                                 (owner[0], path + "."))
+
     if not restrict:
         yield header
 
@@ -155,8 +215,15 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
                 yield prefix + line
             continue
         i = anonymous_decls.index(cursor)
-        for line in cursor.lines(name=f"pxdgen_anon_{name}_{i}", typedef=True):
-            yield prefix + line 
+        kwargs = {}
+        if cursor in anon_cnames:
+            kwargs["cname"], kwargs["owner"] = anon_cnames[cursor]
+        elif (restrict and owner is not None
+                and utils.is_anonymous_member(cursor.cursor)):
+            # Its fields are promoted: reached through this owner.
+            kwargs["owner"] = owner
+        for line in cursor.lines(name=f"pxdgen_anon_{name}_{i}", typedef=True, **kwargs):
+            yield prefix + line
 
     # yield f"# process: {name} restrict={restrict}"
     for decl, req in forward_decls:
@@ -192,12 +259,13 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
     for child in children:
         if utils.is_anonymous_member(child.cursor) and child in anonymous_decls:
             anon_name = f"pxdgen_anon_{name}_{anonymous_decls.index(child)}"
-            # qemu:U155: this is the copy hoisted into the parent, so a
-            # member typed by an anonymous record is marked there rather
-            # than named with a pxdgen_anon_ type C does not have.  The
-            # anonymous type's own declaration keeps the field (block is
-            # called without hoist for it).
-            lines = list(child.lines(name=anon_name, typedef=True, hoist=True))
+            # qemu:U161 (D31): the copy hoisted into the parent names a
+            # member typed by an anonymous record with the same
+            # pxdgen_anon_ type as the anonymous type's own declaration,
+            # whose cname spells the promoted path from this owner
+            # (retiring the U155 marker).
+            lines = list(child.lines(name=anon_name, typedef=True, hoist=True,
+                                     owner=owner))
             body = lines[lines.index(child.cython_header(True, anon_name)) + 1:]
             body = [line for line in body if line != TAB + "pass"]
             names = [utils.rename_keywords(n)[0]
@@ -272,13 +340,18 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
                 else:
                     suffix = ''
 
-                if hoist and decl.kind in (clang.cindex.CursorKind.STRUCT_DECL,
-                                           clang.cindex.CursorKind.UNION_DECL):
+                if (restrict
+                        and decl.kind in (clang.cindex.CursorKind.STRUCT_DECL,
+                                          clang.cindex.CursorKind.UNION_DECL)
+                        and decl.language == clang.cindex.LanguageKind.C
+                        and anonymous_decls[ind] not in anon_cnames):
+                    # qemu:U161 (D31): no cname spells the type (no owner
+                    # spelling, or an unsupported declarator shape).
                     kind = "union" if decl.kind == clang.cindex.CursorKind.UNION_DECL else "struct"
                     yield TAB + (f"# pxdgen: unsupported: field {child.name} "
-                                 f"has an anonymous {kind} type C cannot name; "
-                                 f"not hoisted")
+                                 f"has an anonymous {kind} type C cannot name")
                     yield TAB + f"#  pxdgen_anon_{name}_{ind}{token} {child.name}{suffix}"
+                    count -= 1
                     continue
 
                 yield TAB + f"pxdgen_anon_{name}_{ind}{token} {child.name}{suffix}"
@@ -343,6 +416,32 @@ def block(children: List[CCursor], name: str, header: str, restrict: bool, names
 
     if not count:
         yield TAB + "pass"
+
+
+def record_owner(cursor: clang.cindex.Cursor, name: str, cname: Optional[str],
+                 spelling: str, owner: Optional[Tuple[str, str]]) -> Optional[Tuple[str, str]]:
+    """
+    The `(type, prefix)` owner a C record's fields are reached through
+    (block, qemu:U161): the owner given by the enclosing block (an
+    anonymous member, or an anonymous field type, which also has its
+    cname), else the record itself under the C spelling of its Cython
+    header.  None for C++ and for a synthetic `pxdgen_anon_` name with
+    no owner given: C has no spelling for it.
+
+    @param cursor  : The record's cursor.
+    @param name    : The Cython name it is declared under.
+    @param cname   : Its quoted cname, if any.
+    @param spelling: The C spelling Cython gives the header without one.
+    @param owner   : The owner given by the enclosing block.
+    @return: tuple or None.
+    """
+    if cursor.language != clang.cindex.LanguageKind.C:
+        return None
+    if owner is not None:
+        return owner
+    if cname is not None or name.startswith("pxdgen_anon_"):
+        return None
+    return spelling, ""
 
 
 class CCursor:
@@ -1244,30 +1343,39 @@ class Union(CCursor):
         @return: Generator[str]
         """
         name = kwargs.get("name", self.name)
+        cname = kwargs.get("cname")
+        header = Union.cython_header(kwargs.get("typedef", False), name, cname)
 
         if not self.is_definition or kwargs.get("mode") in FORWARD_MODES:
-            yield Union.cython_header(kwargs.get("typedef", False), name)
+            yield header
             yield TAB + "pass"
             return
 
         for line in block(
             self._children,
             name,
-            Union.cython_header(kwargs.get("typedef", False), name),
+            header,
             True,
-            hoist=kwargs.get("hoist", False)
+            hoist=kwargs.get("hoist", False),
+            owner=record_owner(self.cursor, name, cname, f"union {name}",
+                               kwargs.get("owner"))
         ):
             yield line
 
     @staticmethod
-    def cython_header(typedef: bool, name: str) -> str:
+    def cython_header(typedef: bool, name: str, cname: Optional[str] = None) -> str:
         """
         The Cython header declaration for this union.
 
         @param typedef: Whether this is a typedef'd union.
         @param name: The name to use for this declaration.
+        @param cname: The C spelling of the type, quoted after the name
+                      (qemu:U161).  It takes the ctypedef form: Cython
+                      would spell `cdef union X "c"` as `union c`.
         @return: str.
         """
+        if cname is not None:
+            return f'ctypedef union {name} "{cname}":'
         return f"{'cdef ' if typedef else ''}union {name}:"
 
 
@@ -1405,10 +1513,13 @@ class Struct(CCursor):
         @return: Generator[str]
         """
         name = kwargs.get("name", self.name)
+        cname = kwargs.get("cname")
+        typedef = kwargs.get("typedef", False)
+        header = self.cython_header(typedef, name, cname)
         # restrict = kwargs.get("restrict", False)
 
         if kwargs.get("mode") in FORWARD_MODES:
-            yield self.cython_header(kwargs.get("typedef", False), name)
+            yield header
             yield TAB + "pass"
             return
 
@@ -1420,25 +1531,37 @@ class Struct(CCursor):
         for line in block(
             self._children,
             name,
-            self.cython_header(kwargs.get("typedef", False), name),
+            header,
             True,
-            hoist=kwargs.get("hoist", False)
+            hoist=kwargs.get("hoist", False),
+            owner=None if self.is_cppclass else record_owner(
+                self.cursor, name, cname,
+                name if self._is_typedef(typedef, name) else f"struct {name}",
+                kwargs.get("owner"))
         ):
             yield line
 
-    def cython_header(self, typedef: bool, name: str) -> str:
+    def _is_typedef(self, typedef: bool, name: str) -> bool:
+        # qemu:U92: a C struct with no same-name typedef is `struct X`
+        # in C, never `X`: declared under its own tag, it takes the
+        # non-ctypedef form, which Cython spells `struct X`.
+        if typedef and name == self.cursor.spelling and utils.is_bare_tag(self.cursor):
+            return False
+        return typedef
+
+    def cython_header(self, typedef: bool, name: str, cname: Optional[str] = None) -> str:
         """
         The Cython header for this struct/class.
 
         @param typedef: Whether this should be printed as a typedef.
         @param name: The name to use for this header.
+        @param cname: The C spelling of the type, quoted after the name
+                      in the ctypedef form (qemu:U161).
         @return: str.
         """
-        # qemu:U92: a C struct with no same-name typedef is `struct X`
-        # in C, never `X`: declared under its own tag, it takes the
-        # non-ctypedef form, which Cython spells `struct X`.
-        if typedef and name == self.cursor.spelling and utils.is_bare_tag(self.cursor):
-            typedef = False
+        typedef = self._is_typedef(typedef, name)
+        if cname is not None and typedef and not self.is_cppclass:
+            return f'ctypedef struct {name}{self._tmpl_params} "{cname}":'
         return "{}{} {}{}:".format(
             "ctypedef " if typedef and not self.is_cppclass else '',
             "cppclass" if self.is_cppclass else "struct",

@@ -18,16 +18,27 @@ commented out under an `unsupported` note.
 
 qemu:U155: a member whose type is an anonymous record (`Deep.p`,
 `Two.s1`) used to be copied into the parent as a `pxdgen_anon_` type,
-which C does not have.  The hoisted copy is now marked unsupported, so
-a by-value conversion of the parent (`return d`) compiles; the
-anonymous type's own declaration keeps the field.  A named field of an
-anonymous record type directly in a named record (`NamedAnon.f`) is
-pre-existing and keeps its `pxdgen_anon_` spelling, pinned as the
-control.
+which C does not have, and a by-value conversion of the parent failed
+gcc.  U155 marked the hoisted copy unsupported.
+
+qemu:U161 (D31, option A): the synthetic type of a named field of an
+anonymous struct or union now carries a GNU `__typeof__` cname naming
+the real C type, `ctypedef struct pxdgen_anon_X
+"__typeof__(((Owner *)0)->field)":` (`ctypedef union` for a union:
+Cython spells `cdef union X "c"` as `union c`).  Owner is the named
+record the field is reached through; a field of an anonymous member
+is promoted to it, so the hoisted copy (`Two.s1`, `Deep.p`, through
+three levels in `Three.deep`) is declared again, the U155 marker
+retired.  Pointers and arrays take the element: `pp[0]`, `ppp[0][0]`,
+`ar2[0]`.  A field inside an anonymous field extends the path
+(`out.inner`).  A declarator no `[0]` path spells (a pointer to an
+array, `PtrArr.pa`) stays marked unsupported; no `pxdgen_anon_` name
+reaches C.  The stub converts every record by value and compiles.
 
 qemu:U156: a C++ anonymous union or struct member is not hoisted (the
 contract is C11); it is now marked unsupported and its body commented
-out instead of being silently dropped.
+out instead of being silently dropped.  The C++ output is unchanged by
+U161: no cname is given there.
 
 Run from anywhere: python tests/test_anon_member.py (or
 tests/run_tests.py, which also runs these).
@@ -66,7 +77,7 @@ cdef extern from "main.h":
     ctypedef struct pxdgen_anon_pxdgen_anon_Deep_0_0:
         int lo
         int hi
-    ctypedef struct pxdgen_anon_pxdgen_anon_Deep_0_1:
+    ctypedef struct pxdgen_anon_pxdgen_anon_Deep_0_1 "__typeof__(((Deep *)0)->p)":
         int px
     cdef union pxdgen_anon_Deep_0:
         int lo
@@ -78,8 +89,7 @@ cdef extern from "main.h":
         int lo
         int hi
         long long both
-        # pxdgen: unsupported: field p has an anonymous struct type C cannot name; not hoisted
-        #  pxdgen_anon_pxdgen_anon_Deep_0_1 p
+        pxdgen_anon_pxdgen_anon_Deep_0_1 p
     # ctypedef Deep Deep
     ctypedef struct pxdgen_anon_U_0:
         short h0
@@ -98,42 +108,116 @@ cdef extern from "main.h":
         #  int _type "type"
         #  float ftype
     # ctypedef Clash Clash
-    ctypedef struct pxdgen_anon_pxdgen_anon_Two_0_0:
+    ctypedef struct pxdgen_anon_pxdgen_anon_Two_0_0 "__typeof__(((Two *)0)->s1)":
         int a1
     cdef union pxdgen_anon_Two_0:
         pxdgen_anon_pxdgen_anon_Two_0_0 s1
         int b1
-    ctypedef struct pxdgen_anon_pxdgen_anon_Two_1_0:
+    ctypedef struct pxdgen_anon_pxdgen_anon_Two_1_0 "__typeof__(((Two *)0)->s2)":
         int a2
     cdef union pxdgen_anon_Two_1:
         pxdgen_anon_pxdgen_anon_Two_1_0 s2
         int b2
     ctypedef struct Two:
-        # pxdgen: unsupported: field s1 has an anonymous struct type C cannot name; not hoisted
-        #  pxdgen_anon_pxdgen_anon_Two_0_0 s1
+        pxdgen_anon_pxdgen_anon_Two_0_0 s1
         int b1
-        # pxdgen: unsupported: field s2 has an anonymous struct type C cannot name; not hoisted
-        #  pxdgen_anon_pxdgen_anon_Two_1_0 s2
+        pxdgen_anon_pxdgen_anon_Two_1_0 s2
         int b2
     # ctypedef Two Two
-    ctypedef struct pxdgen_anon_pxdgen_anon_ArrAnon_0_0:
+    ctypedef struct pxdgen_anon_pxdgen_anon_ArrAnon_0_0 "__typeof__(((ArrAnon *)0)->ar2[0])":
         int r
     cdef union pxdgen_anon_ArrAnon_0:
         pxdgen_anon_pxdgen_anon_ArrAnon_0_0 ar2[3]
         int z
     ctypedef struct ArrAnon:
         int k
-        # pxdgen: unsupported: field ar2 has an anonymous struct type C cannot name; not hoisted
-        #  pxdgen_anon_pxdgen_anon_ArrAnon_0_0 ar2[3]
+        pxdgen_anon_pxdgen_anon_ArrAnon_0_0 ar2[3]
         int z
     # ctypedef ArrAnon ArrAnon
-    ctypedef struct pxdgen_anon_NamedAnon_0:
+    ctypedef struct pxdgen_anon_NamedAnon_0 "__typeof__(((NamedAnon *)0)->f)":
         int q
     ctypedef struct NamedAnon:
         int k
         pxdgen_anon_NamedAnon_0 f
     # ctypedef NamedAnon NamedAnon
+    ctypedef union pxdgen_anon_NamedAnonU_0 "__typeof__(((NamedAnonU *)0)->u)":
+        int i
+        float fl
+    ctypedef struct NamedAnonU:
+        pxdgen_anon_NamedAnonU_0 u
+    # ctypedef NamedAnonU NamedAnonU
+    ctypedef struct pxdgen_anon_pxdgen_anon_PtrAnon_0_0 "__typeof__(((PtrAnon *)0)->pp[0])":
+        int v
+    ctypedef struct pxdgen_anon_pxdgen_anon_PtrAnon_0_1 "__typeof__(((PtrAnon *)0)->ppp[0][0])":
+        int c
+    ctypedef struct pxdgen_anon_pxdgen_anon_PtrAnon_0_2 "__typeof__(((PtrAnon *)0)->parr[0][0])":
+        int e
+    ctypedef union pxdgen_anon_pxdgen_anon_PtrAnon_0_3 "__typeof__(((PtrAnon *)0)->pu[0])":
+        int ui
+        float uf
+    cdef union pxdgen_anon_PtrAnon_0:
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_0* pp
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_1** ppp
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_2* parr[2]
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_3* pu
+    ctypedef struct PtrAnon:
+        int k
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_0* pp
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_1** ppp
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_2* parr[2]
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_3* pu
+    # ctypedef PtrAnon PtrAnon
+    ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 "__typeof__(((Three *)0)->deep)":
+        int t
+    cdef union pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0:
+        pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        int u3
+    ctypedef struct pxdgen_anon_pxdgen_anon_Three_0_0:
+        pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        int u3
+        int s3
+    cdef union pxdgen_anon_Three_0:
+        pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        int u3
+        int s3
+        int z3
+    ctypedef struct Three:
+        pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        int u3
+        int s3
+        int z3
+    # ctypedef Three Three
+    ctypedef struct pxdgen_anon_Only_0 "__typeof__(((Only *)0)->only)":
+        int v
+    ctypedef struct Only:
+        pxdgen_anon_Only_0 only
+    # ctypedef Only Only
+    ctypedef struct pxdgen_anon_pxdgen_anon_Nest_0_0 "__typeof__(((Nest *)0)->out.inner)":
+        int n
+    ctypedef struct pxdgen_anon_Nest_0 "__typeof__(((Nest *)0)->out)":
+        pxdgen_anon_pxdgen_anon_Nest_0_0 inner
+    ctypedef struct Nest:
+        pxdgen_anon_Nest_0 out
+    # ctypedef Nest Nest
+    ctypedef struct pxdgen_anon_BareAnon_0 "__typeof__(((struct BareAnon *)0)->f)":
+        int b
+    struct BareAnon:
+        pxdgen_anon_BareAnon_0 f
+    ctypedef struct pxdgen_anon_UOwn_0 "__typeof__(((union UOwn *)0)->s)":
+        int a
+    cdef union UOwn:
+        pxdgen_anon_UOwn_0 s
+        int x
+    # ctypedef UOwn UOwn
+    ctypedef struct pxdgen_anon_PtrArr_0:
+        int m
+    ctypedef struct PtrArr:
+        # pxdgen: unsupported: field pa has an anonymous struct type C cannot name
+        #  pxdgen_anon_PtrArr_0 pa[2]*
+        pass
+    # ctypedef PtrArr PtrArr
     int anon_member_get(FxS*, Deep*, U*, Clash*, Two*, ArrAnon*, NamedAnon*)
+    int anon_member_more(NamedAnonU*, PtrAnon*, Three*, Only*, Nest*, BareAnon*, UOwn*, PtrArr*)
 
 
 """
@@ -232,7 +316,90 @@ cdef extern from "main.h":
         int k
         pxdgen_anon_NamedAnon_0 f
     # ctypedef NamedAnon NamedAnon
+    cdef union pxdgen_anon_NamedAnonU_0:
+        int i
+        float fl
+    ctypedef struct NamedAnonU:
+        pxdgen_anon_NamedAnonU_0 u
+    # ctypedef NamedAnonU NamedAnonU
+    ctypedef struct pxdgen_anon_pxdgen_anon_PtrAnon_0_0:
+        int v
+    ctypedef struct pxdgen_anon_pxdgen_anon_PtrAnon_0_1:
+        int c
+    ctypedef struct pxdgen_anon_pxdgen_anon_PtrAnon_0_2:
+        int e
+    cdef union pxdgen_anon_pxdgen_anon_PtrAnon_0_3:
+        int ui
+        float uf
+    cdef union pxdgen_anon_PtrAnon_0:
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_0* pp
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_1** ppp
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_2* parr[2]
+        pxdgen_anon_pxdgen_anon_PtrAnon_0_3* pu
+    ctypedef struct PtrAnon:
+        int k
+        # pxdgen: unsupported: C++ anonymous union member pxdgen_anon_PtrAnon_0 not hoisted
+        #  pxdgen_anon_pxdgen_anon_PtrAnon_0_0* pp
+        #  pxdgen_anon_pxdgen_anon_PtrAnon_0_1** ppp
+        #  pxdgen_anon_pxdgen_anon_PtrAnon_0_2* parr[2]
+        #  pxdgen_anon_pxdgen_anon_PtrAnon_0_3* pu
+    # ctypedef PtrAnon PtrAnon
+    ctypedef struct pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0:
+        int t
+    cdef union pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0:
+        pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        int u3
+    ctypedef struct pxdgen_anon_pxdgen_anon_Three_0_0:
+        # pxdgen: unsupported: C++ anonymous union member pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0 not hoisted
+        #  pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        #  int u3
+        int s3
+    cdef union pxdgen_anon_Three_0:
+        # pxdgen: unsupported: C++ anonymous struct member pxdgen_anon_pxdgen_anon_Three_0_0 not hoisted
+        #  # pxdgen: unsupported: C++ anonymous union member pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0 not hoisted
+        #  #  pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        #  #  int u3
+        #  int s3
+        int z3
+    ctypedef struct Three:
+        # pxdgen: unsupported: C++ anonymous union member pxdgen_anon_Three_0 not hoisted
+        #  # pxdgen: unsupported: C++ anonymous struct member pxdgen_anon_pxdgen_anon_Three_0_0 not hoisted
+        #  #  # pxdgen: unsupported: C++ anonymous union member pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0 not hoisted
+        #  #  #  pxdgen_anon_pxdgen_anon_pxdgen_anon_pxdgen_anon_Three_0_0_0_0 deep
+        #  #  #  int u3
+        #  #  int s3
+        #  int z3
+        pass
+    # ctypedef Three Three
+    ctypedef struct pxdgen_anon_Only_0:
+        int v
+    ctypedef struct Only:
+        pxdgen_anon_Only_0 only
+    # ctypedef Only Only
+    ctypedef struct pxdgen_anon_pxdgen_anon_Nest_0_0:
+        int n
+    ctypedef struct pxdgen_anon_Nest_0:
+        pxdgen_anon_pxdgen_anon_Nest_0_0 inner
+    ctypedef struct Nest:
+        pxdgen_anon_Nest_0 out
+    # ctypedef Nest Nest
+    ctypedef struct pxdgen_anon_BareAnon_0:
+        int b
+    ctypedef struct BareAnon:
+        pxdgen_anon_BareAnon_0 f
+    ctypedef struct pxdgen_anon_UOwn_0:
+        int a
+    cdef union UOwn:
+        pxdgen_anon_UOwn_0 s
+        int x
+    # ctypedef UOwn UOwn
+    ctypedef struct pxdgen_anon_PtrArr_0:
+        int m
+    ctypedef struct PtrArr:
+        pxdgen_anon_PtrArr_0 pa[2]*
+    # ctypedef PtrArr PtrArr
     int anon_member_get(FxS*, Deep*, U*, Clash*, Two*, ArrAnon*, NamedAnon*)
+    int anon_member_more(NamedAnonU*, PtrAnon*, Three*, Only*, Nest*, BareAnon*, UOwn*, PtrArr*)
 
 
 """
@@ -278,11 +445,78 @@ cdef m.Two pass_two(m.Two w):
 cdef m.ArrAnon pass_arr(m.ArrAnon a):
     return a
 
+# qemu:U161 (D31): the anonymous-typed fields are declared, under
+# synthetic types whose cnames name the real C types; a by-value
+# conversion of each record spells them in C.
+cdef m.NamedAnon pass_named(m.NamedAnon n):
+    return n
+
+cdef m.NamedAnonU pass_named_u(m.NamedAnonU nu):
+    return nu
+
+cdef m.Three pass_three(m.Three t):
+    return t
+
+cdef m.Only pass_only(m.Only o):
+    return o
+
+cdef m.Nest pass_nest(m.Nest ne):
+    return ne
+
+cdef m.BareAnon pass_bare(m.BareAnon b):
+    return b
+
+cdef m.UOwn pass_uown(m.UOwn uo):
+    return uo
+
+cdef m.PtrAnon pass_ptr(m.PtrAnon p):
+    return p
+
+cdef m.PtrArr pass_ptr_arr(m.PtrArr pa):
+    return pa
+
 def convert():
     cdef m.Deep d
     cdef m.Two w
     cdef m.ArrAnon a
-    return pass_deep(d), pass_two(w), pass_arr(a)
+    cdef m.NamedAnon n
+    cdef m.NamedAnonU nu
+    cdef m.Three t
+    cdef m.Only o
+    cdef m.Nest ne
+    cdef m.BareAnon b
+    cdef m.UOwn uo
+    return (pass_deep(d), pass_two(w), pass_arr(a), pass_named(n),
+            pass_named_u(nu), pass_three(t), pass_only(o), pass_nest(ne),
+            pass_bare(b), pass_uown(uo))
+
+# A record with a pointer field has no Python conversion; the pointer
+# shapes are spelled in C through by-value copies, locals of the
+# synthetic types and the member accesses through them.
+def pointers():
+    cdef m.PtrAnon p
+    cdef m.PtrAnon q
+    cdef m.PtrArr pa
+    cdef m.PtrArr pb
+    cdef m.pxdgen_anon_pxdgen_anon_PtrAnon_0_0 v
+    cdef m.pxdgen_anon_pxdgen_anon_PtrAnon_0_1 c
+    cdef m.pxdgen_anon_pxdgen_anon_PtrAnon_0_1 *pc = &c
+    cdef m.pxdgen_anon_pxdgen_anon_PtrAnon_0_2 e
+    cdef m.pxdgen_anon_pxdgen_anon_PtrAnon_0_3 uv
+    v.v = 1
+    c.c = 2
+    e.e = 3
+    uv.uf = 4
+    p.pp = &v
+    q = pass_ptr(p)
+    q.ppp = &pc
+    q.parr[0] = &e
+    q.parr[1] = &e
+    q.pu = &uv
+    pb = pass_ptr_arr(pa)
+    return (q.pp.v + q.ppp[0][0].c + q.parr[1].e + <int>q.pu.uf,
+            sizeof(m.PtrAnon), sizeof(v), sizeof(c), sizeof(e),
+            sizeof(uv), sizeof(m.PtrArr), sizeof(pb))
 
 def run():
     cdef m.FxS s
@@ -322,8 +556,9 @@ class AnonMember(unittest.TestCase):
     def test_file_mode(self):
         # Before U154: FxS held only `kind`, Deep only `a`, U only `w`,
         # Clash only `_type`, and pxdgen_anon_Deep_0 lacked lo/hi.
-        # qemu:U155 pins the hoisted-copy markers (Deep.p, Two.s1/s2,
-        # ArrAnon.ar2) and the unchanged named-record control NamedAnon.f.
+        # qemu:U161 pins the __typeof__ cnames of the direct (NamedAnon.f,
+        # NamedAnonU.u) and hoisted (Deep.p, Two.s1/s2, ArrAnon.ar2,
+        # Three.deep) fields, and the marker left on PtrArr.pa.
         self.assertEqual(self.generate(["-p", CASE_DIR, "-P", CASE_DIR, MAIN]),
                          {"main.pxd": MAIN_PXD})
 
