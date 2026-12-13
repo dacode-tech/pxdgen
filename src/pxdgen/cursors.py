@@ -1613,11 +1613,24 @@ class Namespace:
 
         for cursor in self.cursors:
             for children in cursor:
-                # qemu:U169: test the file first.  _child_filter specialises
-                # the cursor, and about 99 % of a TU's top-level cursors lie
-                # outside the main header; the file test below drops them
-                # anyway.  An unreadable location still reaches the filter,
-                # which reports it on stderr.
+                # qemu:U169, U170: test the file first.  About 99 % of a
+                # TU's top-level cursors lie outside the main header, and
+                # _child_filter specialises the cursor it is given.  A
+                # top-level cursor outside the main header, or one whose
+                # location.file is None, is skipped here, before
+                # _child_filter and specialize().  An exception a
+                # specialised constructor would raise for such a cursor
+                # (the Struct member/parameter walk, get_template_params,
+                # CCursor address work, RecursionError) is therefore no
+                # longer seen: the header no longer fails for a
+                # declaration it never emits.  What still fails it:
+                # find_namespaces reads the kind of every top-level cursor
+                # that has a file, so an unknown CursorKind there still
+                # raises; and a kept declaration that reaches a type
+                # outside the main header still has that type specialised
+                # by the collector, so an exception there still fails the
+                # header.  An unreadable location still reaches the
+                # filter, which reports it on stderr.
                 try:
                     loc_file = children.location.file
                     if loc_file is None or os.path.abspath(loc_file.name) != self.main_header:
@@ -1626,16 +1639,15 @@ class Namespace:
                     pass
                 if not self._child_filter(children):
                     continue
-                if os.path.abspath(children.location.file.name) == self.main_header:
-                    # qemu:U148: a C record or enum definition nested in
-                    # this record belongs to the namespace; it is declared
-                    # here, before the record whose fields name it.
-                    if children.kind in ANON_KINDS and children.is_definition():
-                        for nested in utils.hoisted_tags(children):
-                            if (self._child_filter(nested) and
-                                    os.path.abspath(nested.location.file.name) == self.main_header):
-                                self.children[nested] = None
-                    self.children[children] = None
+                # qemu:U148: a C record or enum definition nested in
+                # this record belongs to the namespace; it is declared
+                # here, before the record whose fields name it.
+                if children.kind in ANON_KINDS and children.is_definition():
+                    for nested in utils.hoisted_tags(children):
+                        if (self._child_filter(nested) and
+                                os.path.abspath(nested.location.file.name) == self.main_header):
+                            self.children[nested] = None
+                self.children[children] = None
 
         if verbose:
             print("====================")

@@ -5,6 +5,10 @@ of a translation unit's top-level cursors lie outside the main header
 and are dropped by the file test anyway, so they must not reach the
 filter.  The namespace's children are unchanged.
 
+qemu:U170: the skip is total for an outside cursor the header never
+reaches: an exception its specialisation would raise is not seen.  An
+outside type a kept declaration reaches is still specialised.
+
 Run from anywhere: python tests/test_child_filter_scope.py (or
 tests/run_tests.py, which also runs these).
 """
@@ -14,6 +18,7 @@ import unittest
 import clang.cindex
 
 from _harness import EXTRA_INCLUDE, FIXTURES_DIR
+import pxdgen.cursors
 from pxdgen.cursors import Namespace
 from pxdgen.extensions import load_extensions
 
@@ -64,6 +69,35 @@ class ChildFilterScope(unittest.TestCase):
     def test_children_unchanged(self):
         self.assertEqual(sorted(c.spelling for c in self.space.children),
                          ["Inner", "Outer", "main_fn"])
+
+    def _space_raising_for(self, spellings):
+        # qemu:U170: specialize() raises for the named other.h cursors.
+        original = pxdgen.cursors.specialize
+
+        def raising(cursor):
+            if file_of(cursor) == OTHER and cursor.spelling in spellings:
+                raise RuntimeError(f"specialised {cursor.spelling}")
+            return original(cursor)
+
+        pxdgen.cursors.specialize = raising
+        try:
+            return Namespace([self.tu.cursor], False, False, MAIN, {MAIN}, [])
+        finally:
+            pxdgen.cursors.specialize = original
+
+    def test_outside_cursor_exception_not_seen(self):
+        # qemu:U170: an outside cursor the header never reaches is not
+        # specialised at all, so its constructor raising does not fail
+        # the namespace, and the children are unchanged.
+        space = self._space_raising_for({"Other", "other_fn"})
+        self.assertEqual(sorted(c.spelling for c in space.children),
+                         ["Inner", "Outer", "main_fn"])
+
+    def test_reached_outside_type_still_specialised(self):
+        # qemu:U170: Outer.o names other_t, so the collector still
+        # specialises it and its exception still fails the namespace.
+        with self.assertRaisesRegex(RuntimeError, "specialised other_t"):
+            self._space_raising_for({"other_t"})
 
 
 if __name__ == "__main__":
