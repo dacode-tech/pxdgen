@@ -1616,21 +1616,27 @@ class Namespace:
                 # qemu:U169, U170: test the file first.  About 99 % of a
                 # TU's top-level cursors lie outside the main header, and
                 # _child_filter specialises the cursor it is given.  A
-                # top-level cursor outside the main header, or one whose
-                # location.file is None, is skipped here, before
-                # _child_filter and specialize().  An exception a
-                # specialised constructor would raise for such a cursor
-                # (the Struct member/parameter walk, get_template_params,
-                # CCursor address work, RecursionError) is therefore no
-                # longer seen: the header no longer fails for a
-                # declaration it never emits.  What still fails it:
-                # find_namespaces reads the kind of every top-level cursor
-                # that has a file, so an unknown CursorKind there still
+                # cursor here (a TU top-level cursor for the root C
+                # namespace, a member for a named namespace or class)
+                # that lies outside the main header, or whose
+                # location.file is None, is skipped before _child_filter
+                # runs at all.  An exception the filter or specialize()
+                # would raise for such a cursor is therefore no longer
+                # seen, e.g. from access_specifier, the class_space kind
+                # check, is_extra_decl/get_definition, the Struct
+                # member/parameter walk, get_template_params, CCursor
+                # address work or RecursionError: the header no longer
+                # fails for a declaration it never emits.  What still
+                # fails it: find_namespaces reads the kind of every
+                # file-bearing cursor it walks, all of the TU's top-level
+                # ones included, so an unknown CursorKind there still
                 # raises; and a kept declaration that reaches a type
                 # outside the main header still has that type specialised
                 # by the collector, so an exception there still fails the
-                # header.  An unreadable location still reaches the
-                # filter, which reports it on stderr.
+                # header.  If .location or .file raises, the filter
+                # reports it on stderr and drops the cursor; if only
+                # File.name raises, the cursor is kept (not reachable
+                # with libclang).
                 try:
                     loc_file = children.location.file
                     if loc_file is None or os.path.abspath(loc_file.name) != self.main_header:
