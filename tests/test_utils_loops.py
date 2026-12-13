@@ -4,7 +4,11 @@ get_underlying_type and find_namespaces.
 
 Each test pins the expected result directly and also compares it with a
 verbatim copy of the pre-R7 recursive implementation (the oracle), so a
-divergence shows up both as a wrong value and as a mismatch.
+divergence shows up both as a wrong value and as a mismatch.  The one
+deviation from verbatim is the qemu:U165 fix, applied to both forms: a
+constant-array run is spelled outermost dimension first (`[2][3]` for
+`int a[2][3]`), where the pre-R7 code reversed it; the oracle keeps the
+pre-R7 structure otherwise.
 
 Run from anywhere: python tests/test_utils_loops.py (or tests/run_tests.py,
 which also runs these).
@@ -31,6 +35,7 @@ T = clang.cindex.TypeKind
 
 
 # -- oracles: the pre-R7 recursive implementations, verbatim ----------------
+# (old_get_underlying_type carries the qemu:U165 run-order fix, see above)
 
 def old_get_underlying_type(ctype):
     if ctype.kind == clang.cindex.TypeKind.POINTER:
@@ -53,7 +58,7 @@ def old_get_underlying_type(ctype):
             parts.append(ctype.get_array_size())
             ctype = ctype.get_array_element_type()
 
-        parts.reverse()
+        # qemu:U165: no parts.reverse(); the run is outermost first.
         token = ''
 
         for t in parts:
@@ -131,11 +136,12 @@ C_MATRIX = {
     "t_cpc": (T.INT, "const int", "**"),
     "t_inc": (T.INT, "int", "[]"),
     "t_c1": (T.INT, "int", "[4]"),
-    # CONSTANTARRAY runs are emitted innermost dimension first.
-    "t_c23": (T.INT, "int", "[3][2]"),
-    "t_c234": (T.INT, "int", "[4][3][2]"),
+    # A CONSTANTARRAY run is emitted outermost dimension first, as C
+    # declares it (qemu:U165); the wrappers around it stay innermost first.
+    "t_c23": (T.INT, "int", "[2][3]"),
+    "t_c234": (T.INT, "int", "[2][3][4]"),
     "t_ap": (T.INT, "int", "*[4]"),
-    "t_ap23": (T.INT, "int", "*[3][2]"),
+    "t_ap23": (T.INT, "int", "*[2][3]"),
     "t_pa": (T.INT, "int", "[3]*"),
     "t_ppa": (T.INT, "int", "[3]**"),
     "t_pinc": (T.INT, "int", "*[]*"),
@@ -160,7 +166,7 @@ CXX_MATRIX = {
     "t_plref": (T.INT, "int", "*&"),
     "t_pprref": (T.INT, "int", "**&&"),
     "t_lref_arr": (T.INT, "int", "[5]&"),
-    "t_rref_arr": (T.INT, "int", "[3][2]&&"),
+    "t_rref_arr": (T.INT, "int", "[2][3]&&"),
     "t_lref_pa": (T.INT, "int", "[3]*&"),
     "t_lref_ap": (T.INT, "int", "*[4]&"),
     "t_lref_inc": (T.INT, "int", "[]&"),
@@ -234,7 +240,7 @@ class UnderlyingTypeLoop(unittest.TestCase):
         t = FakeType(T.RVALUEREFERENCE, t)
         ut, tok = get_underlying_type(t)
         self.assertIs(ut, leaf)
-        self.assertEqual(tok, "&**[][9][7][]*&&")
+        self.assertEqual(tok, "&**[][7][9][]*&&")
         self.assertEqual((ut, tok), old_get_underlying_type(t))
 
     def test_depth_beyond_recursion_limit(self):

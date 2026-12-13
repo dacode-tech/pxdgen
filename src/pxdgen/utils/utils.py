@@ -889,7 +889,13 @@ def full_type_repr(ctype: clang.cindex.Type, ref_cursor: clang.cindex.Cursor) ->
     elif ctype.kind == clang.cindex.TypeKind.RVALUEREFERENCE:
         return full_type_repr(ctype.get_pointee(), ref_cursor) + "&&"
     elif ctype.kind == clang.cindex.TypeKind.CONSTANTARRAY:
-        return full_type_repr(ctype.get_array_element_type(), ref_cursor) + f"[{ctype.get_array_size()}]"
+        # A constant-array run is spelled outermost dimension first, as
+        # C declares it: int[2][3] for `int a[2][3]` (qemu:U165).
+        token = ''
+        while ctype.kind == clang.cindex.TypeKind.CONSTANTARRAY:
+            token += f"[{ctype.get_array_size()}]"
+            ctype = ctype.get_array_element_type()
+        return full_type_repr(ctype, ref_cursor) + token
     elif ctype.kind in (clang.cindex.TypeKind.INCOMPLETEARRAY, clang.cindex.TypeKind.VARIABLEARRAY):
         return full_type_repr(ctype.get_array_element_type(), ref_cursor) + "[]"
 
@@ -978,7 +984,8 @@ def get_underlying_type(ctype: clang.cindex.Type) -> Tuple[clang.cindex.Type, st
                 parts.append(ctype.get_array_size())
                 ctype = ctype.get_array_element_type()
 
-            parts.reverse()
+            # The run itself is spelled outermost dimension first, as C
+            # declares it: [2][3] for `int a[2][3]` (qemu:U165).
             token = ''
 
             for t in parts:
