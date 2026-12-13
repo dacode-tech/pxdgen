@@ -21,6 +21,7 @@ from test_empty_anon import *  # noqa: F401,F403
 from test_nested_record import *  # noqa: F401,F403
 from test_anon_member import *  # noqa: F401,F403
 from test_bare_struct import *  # noqa: F401,F403
+from test_child_filter_scope import *  # noqa: F401,F403
 
 
 TEST_CODE = """{}

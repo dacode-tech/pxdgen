@@ -1613,6 +1613,17 @@ class Namespace:
 
         for cursor in self.cursors:
             for children in cursor:
+                # qemu:U169: test the file first.  _child_filter specialises
+                # the cursor, and about 99 % of a TU's top-level cursors lie
+                # outside the main header; the file test below drops them
+                # anyway.  An unreadable location still reaches the filter,
+                # which reports it on stderr.
+                try:
+                    loc_file = children.location.file
+                    if loc_file is None or os.path.abspath(loc_file.name) != self.main_header:
+                        continue
+                except AttributeError:
+                    pass
                 if not self._child_filter(children):
                     continue
                 if os.path.abspath(children.location.file.name) == self.main_header:
